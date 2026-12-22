@@ -165,3 +165,109 @@ def test_schema_version_and_missing_file(tmp_path):
         store.db.execute("PRAGMA user_version=999")
     with pytest.raises(StoreError, match="unsupported schema"):
         Store(path, KEY)
+
+
+def test_v1_upgrade_saves_pending_and_preserves_conflicts(tmp_path):
+    from importlib.resources import files
+    path = tmp_path / 'legacy.db'
+    schema = files('lifegit').joinpath('schema.sql').read_text().split('CREATE TABLE trust_events')[0]
+    db = sql.connect(str(path), isolation_level=None)
+    db.execute("PRAGMA key = 'legacy-key'")
+    db.executescript(schema + 'PRAGMA user_version = 1;')
+    db.close()
+    # Build an actual v1 fixture without invoking the v2 opener.
+    legacy = Store.__new__(Store)
+    legacy.clock = lambda: at(8)
+    legacy.db = sql.connect(str(path), isolation_level=None)
+    legacy.db.row_factory = sql.Row
+    legacy.db.execute("PRAGMA key = 'legacy-key'")
+    legacy.create_topic('旧库', policy_id='local-owner', topic_id='T1')
+    first = propose(legacy)
+    approve(legacy, first)
+    rid = record_id(legacy, first)
+    pending = propose(legacy, 'pending', record_id=rid,parent_id=first,reason='修订')
+    stale = propose(legacy, 'stale', record_id=rid,parent_id=first,reason='冲突')
+    legacy.close()
+    with Store(path, 'legacy-key', clock=lambda: at(9)) as upgraded:
+        assert upgraded.db.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert upgraded.revision(pending)['status'] == 'approved'
+        assert upgraded.revision(stale)['status'] == 'rejected'
+        assert upgraded.pending('T1') == []
+        assert upgraded.timeline('T1')[0]['revision_id'] == pending
+        assert len(upgraded.history(rid)) == 3
+    with Store(path, 'legacy-key', clock=lambda: at(10)) as reopened:
+        assert len(reopened.history(rid)) == 3
+
+
+def test_dispute_survives_reopen_and_preserves_historical_state(vault, tmp_path):
+    first = propose(vault)
+    approve(vault, first)
+    rid = record_id(vault, first)
+    vault.clock = lambda: at(10)
+    vault.flag_untrusted(rid, revision_id=first, reason='用户异议', actor='local-owner')
+    snapshot = vault.timeline('T1', as_of=at(9))[0]
+    assert snapshot['trust_status_at_time'] == 'trusted'
+    assert snapshot['current_trust_status'] == 'untrusted'
+    assert vault.timeline('T1') == []
+    with pytest.raises(sql.IntegrityError):
+        vault.db.execute("UPDATE trust_events SET status='trusted'")
+    with pytest.raises(sql.IntegrityError):
+        vault.db.execute('DELETE FROM trust_events')
+    with Store(tmp_path / 'memory.db', KEY, clock=lambda: at(11)) as reopened:
+        assert reopened.trust_status(rid) == 'untrusted'
+        assert reopened.timeline('T1') == []
+        reopened.review_trust(rid, revision_id=first, expected_head=first,
+                             expected_objection=reopened.trust_history(rid)[-1]['sequence'])
+        assert len(reopened.timeline('T1')) == 1
+    assert vault.trust_status(rid) == 'trusted'
+
+
+def test_historical_snapshot_replays_trust_and_versions(vault):
+    def month(number):
+        return datetime.fromisoformat(f'2026-{number:02d}-15T12:00:00+09:00')
+    vault.clock = lambda: month(1)
+    original = propose(vault,valid_from='2026-01-01',content='一月记忆')
+    approve(vault, original)
+    rid = record_id(vault, original)
+    vault.clock = lambda: month(2)
+    vault.flag_untrusted(rid,revision_id=original,reason='二月异议',actor='owner')
+    assert vault.timeline('T1') == []
+    feb = vault.timeline('T1',as_of=month(2))[0]
+    assert feb['trust_status'] == feb['trust_status_at_time'] == 'untrusted'
+    vault.clock = lambda: month(3)
+    revision = vault.save_confirmed(actor='assistant',decision_reason='默认保存',
+        topic_id='T1',kind='observation',content='三月更正',valid_from='2026-01-01',author='assistant',
+        request_id='march',source_type='self_report',source_quote='更正原话',record_id=rid,parent_id=original,reason='用户更正')
+    vault.review_trust(rid,revision_id=revision,expected_head=original,
+        expected_objection=vault.trust_history(rid)[-1]['sequence'])
+    jan = vault.timeline('T1',as_of=month(1))[0]
+    feb = vault.timeline('T1',as_of=month(2))[0]
+    march = vault.timeline('T1',as_of=month(3))[0]
+    assert (jan['content'],jan['trust_status_at_time']) == ('一月记忆','trusted')
+    assert (feb['content'],feb['trust_status_at_time'],feb['current_trust_status']) == ('一月记忆','untrusted','trusted')
+    assert (march['content'],march['trust_status_at_time']) == ('三月更正','trusted')
+    assert vault.timeline('T1')[0]['revision_id'] == revision
+    vault.clock = lambda: month(4)
+    vault.flag_untrusted(rid,revision_id=revision,reason='四月再次异议',actor='owner')
+    assert vault.timeline('T1') == []
+    assert vault.timeline('T1',as_of=month(3))[0]['trust_status_at_time'] == 'trusted'
+    assert vault.timeline('T1',as_of=month(3))[0]['current_trust_status'] == 'untrusted'
+    assert vault.timeline('T1',as_of=datetime.fromisoformat('2025-12-01T00:00:00Z')) == []
+
+
+def test_trust_events_reject_clock_rollback(vault):
+    first = propose(vault)
+    approve(vault,first)
+    rid = record_id(vault,first)
+    vault.clock = lambda:at(7)
+    with pytest.raises(StoreError,match='clock moved backwards'):
+        vault.flag_untrusted(rid,revision_id=first,reason='异议',actor='owner')
+    assert vault.trust_history(rid) == []
+    vault.clock = lambda:at(10)
+    vault.flag_untrusted(rid,revision_id=first,reason='异议',actor='owner')
+    event = vault.trust_history(rid)[-1]['sequence']
+    vault.clock = lambda:at(9)
+    with pytest.raises(StoreError,match='clock moved backwards'):
+        vault.review_trust(rid,revision_id=first,expected_head=first,expected_objection=event)
+    assert vault.trust_status(rid) == 'untrusted'
+    assert len(vault.trust_history(rid)) == 1

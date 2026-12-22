@@ -168,13 +168,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond({"timeline": store.timeline(topic,
                     start=query.get("start", [None])[0], end=query.get("end", [None])[0],
                     as_of=datetime.fromisoformat(cutoff) if cutoff else None),
-                    "pending": store.pending(topic), "reviewed": store.reviewed(topic)})
+                    "pending": store.pending(topic), "reviewed": store.reviewed(topic),
+                    "disputed": store.disputed(topic)})
             if not post and route == "/api/history":
-                return self.respond({"history": store.history(query["id"][0])})
+                return self.respond({"history": store.history(query["id"][0]),
+                    "trust_history": store.trust_history(query["id"][0])})
             if post and route == "/api/topics":
                 return self.respond({"topic_id": store.create_topic(body["title"], policy_id="local-owner")})
             if post and route == "/api/proposals":
-                return self.respond({"revision_id": store.propose(**body)})
+                revision_id = store.save_owner(**body)
+                return self.respond({"revision_id": revision_id,
+                    "trust_status": store.revision(revision_id)["trust_status"]})
+            if post and route == "/api/disputes":
+                store.flag_untrusted(body["record_id"], revision_id=body["revision_id"],
+                    reason=body["reason"], actor="local-owner")
+                return self.respond({"ok": True})
+            if post and route == "/api/trust":
+                store.review_trust(body["record_id"], revision_id=body["revision_id"],
+                    expected_head=body["expected_head"], expected_objection=body["expected_objection"],
+                    reason=body.get("reason", ""))
+                return self.respond({"ok": True})
             if post and route == "/api/decisions":
                 if type(body["approve"]) is not bool:
                     raise ValueError("审批操作无效")

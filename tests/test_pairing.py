@@ -18,7 +18,7 @@ def pair(server, **options):
     unlock(server)
     topic = request(server, '/api/topics', {'title':'电吉他'})[1]['topic_id']
     status, result = request(server, '/api/pairings', dict(label='guitar client', topic_ids=[topic],
-        passphrase='fictional-web-key', **options))
+        passphrase='fictional-web-key', **{'create':True,'revise':True,'dispute':True,**options}))
     assert status == 200
     config = result['config']['mcpServers']['lifegit']
     return topic, result['client_id'], config
@@ -271,3 +271,42 @@ def test_keychain_delete_failure_is_not_silently_ignored(tmp_path, monkeypatch):
     monkeypatch.setattr(keychain,'_backend',lambda:Backend())
     with pytest.raises(StoreError):
         keychain.forget(tmp_path/'vault.db')
+
+
+def test_paired_permissions_narrow_and_never_expand(web):
+    topic, _, config = pair(web,create=True,revise=False,dispute=False,read_history=True)
+    token = config['env']['LIFEGIT_CLIENT_TOKEN']
+    for scope in [dict(revise=True),dict(dispute=True),dict(history=True,read_history=False)]:
+        assert pair_call(web,token,'begin_access',scope)[0] in (400,403)
+    status, challenge = pair_call(web,token,'begin_access',dict(create=False,read_history=False))
+    assert status == 200
+    assert '新增记忆' not in challenge['message'] and '修改记忆' not in challenge['message']
+    lease = pair_call(web,token,'complete_access',dict(challenge=challenge['challenge']))[1]
+    assert not lease['scope']['create'] and not lease['scope']['read_history']
+    assert bridge(web,lease['access_token'],'propose_change',dict(topic_id=topic))[0] == 403
+    assert bridge(web,lease['access_token'],'get_timeline',dict(topic_id=topic,as_of='2026-01-01T00:00:00Z'))[0] == 403
+    full = activate(web,token)
+    assert bridge(web,full,'access_status')[1]['create']
+    assert bridge(web,full,'access_status')[1]['read_history']
+    info = pair_call(web,token,'access_info')[1]
+    assert not info['revise'] and not info['dispute']
+
+
+def test_old_pairing_preserves_reads_without_implicit_write_powers(web):
+    topic, _, config = pair(web,history=True)
+    token = config['env']['LIFEGIT_CLIENT_TOKEN']
+    fingerprint = hashlib.sha256(token.encode()).hexdigest()
+    clients = web.keychain.clients(web.path)
+    for key in ['read_history','create','revise','dispute']:
+        clients[fingerprint].pop(key)
+    web.keychain.save_clients(web.path,clients)
+    web.bridge._clients = None
+    info = pair_call(web,token,'access_info')[1]
+    assert info['read'] and info['read_history']
+    assert not any(info[key] for key in ['create','revise','dispute'])
+    for key in ['create','revise','dispute']:
+        assert pair_call(web,token,'begin_access',{key:True})[0] == 403
+    lease = activate(web,token)
+    assert bridge(web,lease,'get_timeline',dict(topic_id=topic,as_of='2026-01-01T00:00:00Z'))[0] == 200
+    assert bridge(web,lease,'propose_change',dict(topic_id=topic))[0] == 403
+    assert bridge(web,lease,'access_status')[1]['history']

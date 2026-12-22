@@ -13,7 +13,7 @@ uv run lifegit --db "$HOME/.lifegit/private.db" init
 
 命令交互式读取口令，初始化时输入两次。普通库和私密库应分别使用独立口令；口令不写入配置或命令行参数。数据库文件以 `0600` 权限创建，父目录由用户管理。每次命令完成后关闭数据库连接。
 
-创建操作不会覆盖已有文件。打开操作不会隐式创建数据库。当前仅有 schema v1；遇到未知版本会拒绝打开，不会自动修改文件。
+创建操作不会覆盖已有文件。打开操作不会隐式创建数据库。当前使用 schema v2；首次解锁 v1 数据库时在事务内升级，新增不可变信任事件。原有待审批内容按顺序直接生效，父版本过期的冲突修订记为驳回并保留历史。未知版本拒绝打开。
 
 ## 创建主题与记录
 
@@ -27,7 +27,7 @@ uv run lifegit --db "$HOME/.lifegit/general.db" topic "虚构恢复期" --policy
 uv run lifegit --db "$HOME/.lifegit/general.db" propose /path/to/observation.json
 ```
 
-返回 `revision_id`。记录提交后处于 `pending` 状态，尚不出现在时间线；由本人批准或驳回：
+返回 `revision_id`。本人通过 CLI 的 `propose` 命令输入后直接保存到时间线，录入者固定为 `local-owner`，无需再次审批。AI 通过 MCP 提交的所有来源内容也直接保存。只有用户提出异议后的记忆，其修订暂存为 `pending`，本人审批后恢复可信。以下 `decide` 仅处理底层修订状态，不恢复可信：
 
 ```sh
 uv run lifegit --db "$HOME/.lifegit/general.db" decide REVISION_ID --action approve
@@ -49,7 +49,7 @@ uv run lifegit --db "$HOME/.lifegit/general.db" history RECORD_ID
 
 纠正时提交完整快照：沿用 `record_id`，将 `parent_id` 设为当前获批的 `revision_id`，填写 `reason`，并使用新的 `request_id`。新经历不填 `record_id` 和 `parent_id`。
 
-并发纠正可引用同一父版本。审批事务使用 `BEGIN IMMEDIATE` 串行检查当前获批版本；父版本过期会报冲突，提案仍为待处理。用户可以驳回旧提案，或基于当前版本提交新的提案。撤销也通过提交新提案实现：复制目标历史版本的内容，以当前获批版本为父版本，填写撤销原因，再批准。
+并发纠正可引用同一父版本。保存事务使用 `BEGIN IMMEDIATE` 串行检查当前生效版本；父版本过期会报冲突，应基于当前版本重试。本人保存与自动确认在同一事务完成，过期修改会整体回滚，不会留下待审批提案。撤销也通过保存新版本实现：复制目标历史版本的内容，以当前获批版本为父版本，填写撤销原因后直接保存。
 
 `history` 返回原文、来源、版本、审批状态和审批者。应用可比较各版本字段展示差异；当前 CLI 返回 JSON，本地浏览器界面提供当前版本与提案的日期、内容对照，参见 [界面测试指南](web.md)。
 
@@ -77,3 +77,16 @@ uv run pytest -q
 ```
 
 测试覆盖双时间查询、纠正后的次数、先选版本再筛选日期、请求幂等、并发审批、过期提案、驳回与撤销、父版本归属、时间精度、加密重开、错误口令和库间隔离。测试创建的数据库仅位于临时目录。
+
+## 异议与本人审批
+
+记忆默认可信并直接生效；来源类型独立保留，不表示外部事实已被验证。本人在界面点击“提出异议”，或在 CLI 操作：
+
+```sh
+uv run lifegit --db /path/to/memory.db dispute RECORD_ID REVISION_ID --reason "这条记录不准确"
+uv run lifegit --db /path/to/memory.db trust RECORD_ID SELECTED_REVISION_ID --expected-head CURRENT_REVISION_ID --expected-objection EVENT_SEQUENCE
+```
+
+异议作用于整条记忆及其后续修订。正常时间线排除当前不可信的记忆。显式 `as_of` 历史快照按截止时刻选择版本及最近的信任事件，可以返回当时有争议的记忆；`trust_status` 与 `trust_status_at_time` 表示当时状态，`current_trust_status` 独立表示当前状态。MCP 历史快照必须具备当前有效的历史权限。历史接口仍可查看原文及当前 `trust_status`。`trust_history` 保存异议、恢复可信的操作来源、原因与时间。异议待审批区可确认当前版本或批准某个修订；审批会检查当前版本和异议事件编号，拒绝过期页面操作，未选修订保留为驳回历史。MCP 不提供恢复可信接口。
+
+历史快照不改变审批状态。例：一月可信、二月提出异议、三月本人恢复；三月查询二月，仍显示二月不可信，同时显示当前已可信。可信事件与生效处理均拒绝时钟倒退造成的历史回填。

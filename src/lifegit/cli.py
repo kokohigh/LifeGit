@@ -18,12 +18,22 @@ def main():
     topic = sub.add_parser("topic", help="创建主题")
     topic.add_argument("title")
     topic.add_argument("--policy", required=True)
-    proposal = sub.add_parser("propose", help="从 JSON 文件提交完整记录快照")
+    proposal = sub.add_parser("propose", help="从 JSON 文件直接保存本人记录")
     proposal.add_argument("file")
     decision = sub.add_parser("decide", help="本人审批或驳回提案")
     decision.add_argument("revision_id")
     decision.add_argument("--action", choices=["approve", "reject"], required=True)
     decision.add_argument("--reason", default="")
+    dispute = sub.add_parser("dispute", help="本人提出异议，标记记忆不可信")
+    dispute.add_argument("record_id")
+    dispute.add_argument("revision_id")
+    dispute.add_argument("--reason", required=True)
+    review = sub.add_parser("trust", help="本人审批恢复指定记忆的可信状态")
+    review.add_argument("record_id")
+    review.add_argument("revision_id")
+    review.add_argument("--expected-head", required=True)
+    review.add_argument("--expected-objection", type=int, required=True)
+    review.add_argument("--reason", default="")
     timeline = sub.add_parser("timeline")
     timeline.add_argument("topic_id")
     timeline.add_argument("--start")
@@ -43,11 +53,19 @@ def main():
                 result = {"topic_id": store.create_topic(args.title, policy_id=args.policy)}
             elif args.command == "propose":
                 with open(args.file, encoding="utf-8") as source:
-                    result = {"revision_id": store.propose(**json.load(source))}
+                    result = {"revision_id": store.save_owner(**json.load(source))}
             elif args.command == "decide":
                 store.decide(args.revision_id, approve=args.action == "approve",
                              actor="local-owner", reason=args.reason)
                 result = {"action": args.action, "revision_id": args.revision_id}
+            elif args.command == "dispute":
+                store.flag_untrusted(args.record_id, revision_id=args.revision_id,
+                                     reason=args.reason, actor="local-owner")
+                result = {"trust_status": "untrusted"}
+            elif args.command == "trust":
+                store.review_trust(args.record_id, revision_id=args.revision_id,
+                                   expected_head=args.expected_head, expected_objection=args.expected_objection, reason=args.reason)
+                result = {"trust_status": "trusted"}
             elif args.command == "timeline":
                 result = store.timeline(args.topic_id, start=args.start, end=args.end, as_of=args.as_of)
             else:

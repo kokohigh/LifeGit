@@ -4,7 +4,7 @@ const token = $('meta[name="lifegit-token"]').content;
 let state = {locked: true, topics: []}, selected = null, rows = [], editing = null, requestId = null;
 const kinds = {event:'事件', observation:'观察', state:'状态'};
 const sources = {self_report:'本人自述', document:'文档', inference:'模型推测'};
-const statuses = {approved:'已批准', rejected:'已驳回', pending:'待审批'};
+const statuses = {approved:'已生效', rejected:'已驳回', pending:'异议待审批'};
 let messageTimer;
 function notify(message, error = false) {
   const node = $('#notice');
@@ -77,7 +77,7 @@ async function loadState() {
 async function loadTopic() {
   if (!selected) {
     $('#timeline').replaceChildren(element('div','先在左侧创建主题，再添加第一条记录。','empty'));
-    $('#pending').replaceChildren(element('div','提交记录后，会在这里等待你审批。','empty'));
+    $('#pending').replaceChildren(element('div','有异议的记忆才会在这里等待本人审批。','empty'));
     $('#timeline-count').textContent = '0'; $('#pending-count').textContent = '0'; $('#reviewed').replaceChildren(); return;
   }
   const params = new URLSearchParams({id:selected});
@@ -86,56 +86,72 @@ async function loadTopic() {
   if (filters.get('as_of')) params.set('as_of', new Date(filters.get('as_of')).toISOString());
   const data = await api('/api/topic?' + params);
   rows = data.timeline;
+  $('#timeline-mode').textContent = filters.get('as_of') ? '历史快照：显示当时状态和当前状态' : '仅显示当前可信记忆';
   $('#reviewed').replaceChildren(...data.reviewed.map(row => {
     const node = element('div', undefined, 'reviewed-item');
     node.append(element('p', statuses[row.action] + '：' + row.content), button('查看历史', () => showHistory(row.record_id)));
     return node;
   }));
   $('#timeline-count').textContent = String(rows.length);
-  $('#pending-count').textContent = String(data.pending.length);
+  $('#pending-count').textContent = String(data.disputed.length);
   $('#timeline').replaceChildren(...rows.map(renderRecord));
-  if (!rows.length) $('#timeline').append(element('div','这个查询范围内还没有已获批记录。添加记录并批准，或调整查询条件。','empty'));
-  $('#pending').replaceChildren(...data.pending.map(renderProposal));
-  if (!data.pending.length) $('#pending').append(element('div','暂时没有待审批提案。\n新的记录与纠正都会先来到这里。','empty'));
+  if (!rows.length) $('#timeline').append(element('div','这个查询范围内没有可信记录。添加记录或调整查询条件。','empty'));
+  $('#pending').replaceChildren(...data.disputed.map(renderDispute));
+  if (!data.disputed.length) $('#pending').append(element('div','没有待处理异议。记忆默认直接保存，无需逐条审批。','empty'));
 }
 function renderRecord(row) {
+  const historical = Boolean($('#filters').elements.as_of.value);
   const node = element('article',undefined,'record');
   node.append(element('div',when(row),'date'));
   const body = element('div',undefined,'record-body');
   const meta = element('div',undefined,'meta');
   meta.append(element('span',kinds[row.kind],'badge'),element('span',sources[row.source_type]),element('span',row.author));
   const actions = element('div',undefined,'record-actions');
-  actions.append(button('查看历史', () => showHistory(row.record_id)), button('纠正记录', () => openEditor(row)));
+  actions.append(button('查看历史', () => showHistory(row.record_id)));
+  if (!historical) actions.append(button('纠正记录', () => openEditor(row)), button('提出异议', () => openDispute(row)));
+  if (historical) meta.append(element('span', row.trust_status_at_time === 'untrusted' ? '当时不可信' : '当时可信', 'badge'),
+    element('span', row.current_trust_status === 'untrusted' ? '当前不可信' : '当前可信', 'badge'));
   body.append(meta,element('p',row.content),element('blockquote',row.source_quote,'quote'),
-    element('div','批准于 ' + localTime(row.approved_at),'hint'),actions);
+    element('div','生效于 ' + localTime(row.approved_at),'hint'),actions);
   node.append(body); return node;
 }
-function renderProposal(row) {
-  const node = element('article',undefined,'proposal');
-  node.append(element('span',row.parent_id ? '修订提案':'新记录','badge'),element('h3',row.content),
-    element('div',when(row),'date'),element('div',sources[row.source_type] + ' / ' + row.author,'hint'),
-    element('blockquote',row.source_quote,'quote'));
-  if (row.source_ref) node.append(element('p','来源：' + row.source_ref,'hint'));
-  if (row.reason) node.append(element('p','原因：' + row.reason,'hint'));
-  if (row.current) {
-    const diff = element('div',undefined,'comparison');
-    for (const [title, version] of [['当前获批',row.current], ['本次提案',row]]) {
-      const box = element('div'); box.append(element('strong',title),element('span',when(version)+'\n'+version.content)); diff.append(box);
-    }
-    node.append(diff);
-  }
-  if (row.stale) node.append(element('div','父版本已过期，不能直接批准。请查看历史并基于当前获批版本重新提交。','conflict'));
-  const label = element('label','审批说明（可选）'); const input = element('input'); label.append(input); node.append(label);
-  const actions = element('div',undefined,'actions');
-  const decide = async approve => {
-    await api('/api/decisions',{revision_id:row.revision_id, approve, reason:input.value});
-    await loadTopic(); notify(approve ? '已批准，记录已进入时间线。':'已驳回，提案保留在版本历史。');
+function openDispute(row) {
+  const form = $('#dispute-form'); form.reset();
+  form.elements.record_id.value = row.record_id;
+  form.elements.revision_id.value = row.revision_id;
+  $('#dispute-dialog').showModal();
+}
+function renderDispute(item) {
+  const node = element('article', undefined, 'proposal');
+  node.append(element('span','不可信 · 本人审批','badge'), element('h3',item.current.content),
+    element('blockquote','异议：' + item.objection.reason,'quote'));
+  const approve = async revision => {
+    await api('/api/trust',{record_id:item.record_id,revision_id:revision.revision_id,
+      expected_head:item.current.revision_id,expected_objection:item.objection.sequence});
+    await loadTopic(); notify('已由本人确认，记忆恢复可信。');
   };
-  const yes = button('批准',() => decide(true),'primary'); yes.disabled = row.stale;
-  actions.append(button('驳回',() => decide(false)),yes); node.append(actions,
-    button('查看完整版本',() => showHistory(row.record_id)));
+  node.append(button('确认当前版本并恢复可信', () => approve(item.current),'primary'),
+    button('编辑修订', () => openEditor(item.current)),
+    button('查看历史', () => showHistory(item.record_id)));
+  for (const candidate of item.candidates) {
+    const box = element('div',undefined,'comparison');
+    box.append(element('strong','待确认修订 · ' + candidate.author),
+      element('p',when(candidate) + ' · ' + candidate.content),
+      element('blockquote',candidate.source_quote,'quote'));
+    const yes = button('批准此修订并恢复可信', () => approve(candidate),'primary');
+    yes.disabled = candidate.stale; box.append(yes);
+    if (candidate.stale) box.append(element('p','此修订版本已过期，请基于当前版本重新修改。','hint'));
+    node.append(box);
+  }
   return node;
 }
+$('#dispute-form').addEventListener('submit', event => {event.preventDefault(); safe(async () => {
+  const form = $('#dispute-form');
+  await api('/api/disputes',{record_id:form.elements.record_id.value,
+    revision_id:form.elements.revision_id.value,reason:form.elements.reason.value});
+  $('#dispute-dialog').close(); form.reset(); await loadTopic();
+  notify('已标为不可信，退出正常查询，等待本人审批。');
+});});
 function updatePrecision() {
   const form = $('#record-form'); const precision = form.elements.precision.value;
   const dateInput = form.elements.valid_from;
@@ -146,7 +162,7 @@ function updatePrecision() {
 function openEditor(row = null, restoring = null) {
   const form = $('#record-form'); form.reset(); editing = row; requestId = crypto.randomUUID();
   $('#editor-title').textContent = restoring ? '还原历史版本' : row ? '纠正记录':'新记录';
-  $('#editing-hint').textContent = row ? '提交后仍需审批。原版本继续保留，批准前不会改变时间线。' : '每次新的经历单独记录；提交后先进入待审批列表。';
+  $('#editing-hint').textContent = row ? (row.trust_status === 'untrusted' ? '此记忆存在异议。修订保存后，仍需你本人审批恢复可信。' : '保存后立即更新时间线，原版本继续保留。') : '每次新的经历单独记录；本人输入保存后直接进入时间线。';
   form.elements.kind.disabled = Boolean(row);
   $('#change-reason').required = Boolean(row);
   const source = restoring || row;
@@ -163,27 +179,35 @@ function openEditor(row = null, restoring = null) {
   $('#editor').showModal();
 }
 async function showHistory(id) {
-  const {history} = await api('/api/history?id=' + encodeURIComponent(id));
+  const {history, trust_history} = await api('/api/history?id=' + encodeURIComponent(id));
   const current = history.filter(r => r.status === 'approved').sort((a,b) => a.decision_sequence - b.decision_sequence).at(-1);
   $('#history-list').replaceChildren(...history.map((row,index) => {
     const node = element('section',undefined,'history-item');
     node.append(element('h3','版本 ' + (index+1) + ' · ' + statuses[row.status]), element('div',when(row),'date'),
       element('p',row.content), element('blockquote',row.source_quote,'quote'),
-      element('p','录入：' + localTime(row.recorded_at) + (row.decided_at ? '\n审批：' + localTime(row.decided_at):''),'hint'));
+      element('p','录入：' + localTime(row.recorded_at) + (row.decided_at ? '\n生效处理：' + localTime(row.decided_at):''),'hint'));
     if (row.reason) node.append(element('p','修订原因：'+row.reason,'hint'));
-    if (row.decision_reason) node.append(element('p','审批说明：'+row.decision_reason,'hint'));
+    if (row.decision_reason) node.append(element('p','处理说明：'+row.decision_reason,'hint'));
     const details = element('details'); details.append(element('summary','来源与版本编号'),element('pre',JSON.stringify({
       record_id:row.record_id, revision_id:row.revision_id,parent_id:row.parent_id,
       source_type:row.source_type,source_ref:row.source_ref,author:row.author,decided_by:row.decided_by
     },null,2))); node.append(details);
     if (current && row.status === 'approved' && row.revision_id !== current.revision_id) {
-      node.append(button('用此版本提交还原提案',() => {
+      node.append(button('用此版本还原记录',() => {
         $('#history-dialog').close();
         openEditor(current,row);
       }));
     }
     return node;
   }));
+  if (trust_history.length) {
+    const audit = element('section', undefined, 'history-item');
+    audit.append(element('h3','异议与可信状态历史'));
+    for (const event of trust_history) audit.append(element('p',
+      localTime(event.recorded_at) + ' · ' + (event.status === 'untrusted' ? '提出异议 / 不可信' : '本人审批 / 恢复可信') +
+      ' · ' + event.actor + (event.reason ? ' · ' + event.reason : '')));
+    $('#history-list').prepend(audit);
+  }
   $('#history-dialog').showModal();
 }
 $('#unlock-form').addEventListener('submit',event => {
@@ -209,8 +233,8 @@ $('#record-form').addEventListener('submit',event => {event.preventDefault(); sa
   for (const name of ['kind','author','content','valid_from','precision','source_type','source_ref','source_quote','reason']) payload[name] = form.elements[name].value;
   payload.valid_to = payload.precision === 'range' ? form.elements.valid_to.value || null : null;
   if (editing) {payload.record_id = editing.record_id; payload.parent_id = editing.revision_id;}
-  await api('/api/proposals',payload); $('#editor').close(); form.reset(); editing = null;
-  await loadTopic(); notify('已提交，请在待审批区核对并批准。');
+  const result = await api('/api/proposals',payload); $('#editor').close(); form.reset(); editing = null;
+  await loadTopic(); notify(result.trust_status === 'untrusted' ? '修订已保存，请在异议待审批区确认恢复可信。' : '已保存，记录已更新到时间线。');
 });});
 $('#filters').addEventListener('submit',event => {event.preventDefault(); safe(loadTopic);});
 $('#reset-filters').addEventListener('click',() => {$('#filters').reset(); safe(loadTopic);});
@@ -227,13 +251,17 @@ setInterval(async () => {
   }
 },30000);
 
+function permissionText(scope) {
+  const labels = {read:'读取',read_history:'历史',create:'新增',revise:'修改',dispute:'异议'};
+  return Object.entries(labels).filter(([key]) => scope[key]).map(([,label]) => label).join('、') || '仅列出主题';
+}
 async function loadGrants() {
   if (state.pairing_available) {
     const {clients} = await api('/api/pairings');
     $('#paired-clients').replaceChildren(...clients.map(client => {
       const node = element('div', undefined, 'reviewed-item');
       const titles = client.topic_ids.map(id => state.topics.find(t => t.topic_id === id)?.title || id).join('、');
-      node.append(element('h3', client.label), element('p', titles + '；每次最长 ' + client.minutes + ' 分钟'),
+      node.append(element('h3', client.label), element('p', titles + '；权限：' + permissionText(client) + '；每次最长 ' + client.minutes + ' 分钟'),
         button('撤销配对', async () => {
           await api('/api/unpair', {client_id:client.client_id});
           $('#mcp-config').value = ''; $('#config-section').hidden = true; await loadGrants();
@@ -248,7 +276,7 @@ async function loadGrants() {
   $('#grants').replaceChildren(...grants.map(grant => {
     const node = element('div', undefined, 'reviewed-item');
     const titles = grant.topic_ids.map(id => state.topics.find(t => t.topic_id === id)?.title || id).join('、');
-    node.append(element('h3', grant.label), element('p', titles + '；' + (grant.read ? '可读记录' : '仅提交') + (grant.history ? '，可读历史' : '') + '；到期：' + new Date(grant.expires_at*1000).toLocaleString('zh-CN')),
+    node.append(element('h3', grant.label), element('p', titles + '；' + permissionText(grant) + '；到期：' + new Date(grant.expires_at*1000).toLocaleString('zh-CN')),
       button('撤销授权', async () => {await api('/api/revoke', {grant_id:grant.grant_id}); $('#mcp-config').value = ''; $('#config-section').hidden = true; await loadGrants();}));
     return node;
   }));
@@ -273,7 +301,8 @@ $('#grant-form').addEventListener('submit', event => {event.preventDefault(); sa
   if (!topic_ids.length) throw new Error('请至少选择一个主题。');
   const paired = $('#connection-mode').value === 'paired';
   const body = {label:$('#assistant-label').value, topic_ids, read:$('#grant-read').checked,
-    history:$('#grant-history').checked, minutes:Number($('#grant-minutes').value)};
+    read_history:$('#grant-history').checked, create:$('#grant-create').checked,
+    revise:$('#grant-revise').checked, dispute:$('#grant-dispute').checked, minutes:Number($('#grant-minutes').value)};
   if (paired) body.passphrase = $('#pairing-password').value;
   const result = await api(paired ? '/api/pairings' : '/api/grants', body);
   $('#pairing-password').value = '';

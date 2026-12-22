@@ -21,11 +21,19 @@ def test_owner_cli_flow(tmp_path, monkeypatch, capsys):
         valid_from="2026-04-07", author="owner", request_id="cli-one",
         source_type="self_report", source_quote="虚构原文")), encoding="utf-8")
     revision = run("propose", str(payload))["revision_id"]
-    assert run("timeline", topic) == []
-    run("decide", revision, "--action", "approve")
+    assert run("propose", str(payload))["revision_id"] == revision
     rows = run("timeline", topic)
     assert len(rows) == 1
+    assert rows[0]["author"] == "local-owner"
     assert run("history", rows[0]["record_id"])[0]["status"] == "approved"
+    rid = rows[0]["record_id"]
+    assert run("dispute", rid, revision, "--reason", "本人质疑")["trust_status"] == "untrusted"
+    assert run("timeline", topic) == []
+    assert run("history", rid)[0]["trust_status"] == "untrusted"
+    assert run("trust", rid, revision, "--expected-head", revision,
+               "--expected-objection", "1")["trust_status"] == "trusted"
+    assert len(run("timeline", topic)) == 1
+
 
 
 def test_init_confirmation_does_not_create_file(tmp_path, monkeypatch):

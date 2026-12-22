@@ -81,13 +81,37 @@ class Store:
             if create:
                 self.db.executescript("BEGIN IMMEDIATE;\n" + files("lifegit").joinpath(
                     "schema.sql").read_text() + "\nCOMMIT;")
-            elif version != 1:
+            elif version == 1:
+                self._migrate_v2()
+            elif version != 2:
                 raise StoreError(f"unsupported schema version: {version}")
         except Exception as exc:
             self.db.close()
             if isinstance(exc, StoreError):
                 raise
             raise StoreError("cannot open database or initialize schema") from exc
+
+    def _migrate_v2(self):
+        # Run statements individually: executescript would commit an open transaction.
+        with self._transaction():
+            if self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                return
+            migration = files("lifegit").joinpath("migration_v2.sql").read_text()
+            statement = ""
+            for line in migration.splitlines(keepends=True):
+                statement += line
+                if sql.complete_statement(statement):
+                    self.db.execute(statement)
+                    statement = ""
+            pending = self.db.execute("""SELECT r.* FROM revisions r
+                LEFT JOIN decisions d USING(revision_id) WHERE d.revision_id IS NULL
+                ORDER BY r.recorded_at,r.rowid""").fetchall()
+            for revision in pending:
+                head = self._head(revision["record_id"])
+                current = head["revision_id"] if head else None
+                self.decide(revision["revision_id"], approve=revision["parent_id"] == current,
+                    actor="system:migration-v2", reason="默认直接保存；过期冲突保留在历史中")
+            self.db.execute("PRAGMA user_version = 2")
 
     def close(self):
         self.db.close()
@@ -100,12 +124,18 @@ class Store:
 
     @contextmanager
     def _transaction(self):
-        self.db.execute("BEGIN IMMEDIATE")
+        nested = self.db.in_transaction
+        savepoint = "nested_" + uuid4().hex
+        self.db.execute(f"SAVEPOINT {savepoint}" if nested else "BEGIN IMMEDIATE")
         try:
             yield
-            self.db.execute("COMMIT")
+            self.db.execute(f"RELEASE {savepoint}" if nested else "COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            if nested:
+                self.db.execute(f"ROLLBACK TO {savepoint}")
+                self.db.execute(f"RELEASE {savepoint}")
+            else:
+                self.db.execute("ROLLBACK")
             raise
 
     def create_topic(self, title, *, policy_id, topic_id=None):
@@ -126,7 +156,9 @@ class Store:
 
     def propose(self, *, topic_id, kind, content, valid_from, author, request_id,
                 source_type, source_quote, source_ref="", reason="", record_id=None,
-                parent_id=None, valid_to=None, precision="day"):
+                parent_id=None, valid_to=None, precision="day", needs_confirmation=False):
+        if type(needs_confirmation) is not bool:
+            raise ValueError("needs_confirmation must be boolean")
         if not all(isinstance(v, str) and v.strip() for v in
                    (content, author, request_id, source_quote)):
             raise ValueError("content, author, request_id and source_quote are required")
@@ -137,11 +169,13 @@ class Store:
         if parent_id and (not record_id or not reason.strip()):
             raise ValueError("corrections require record_id and reason")
         start, end = bounds(valid_from, valid_to, precision)
-        payload = json.dumps(dict(topic_id=topic_id, kind=kind, content=content,
+        request_data = dict(topic_id=topic_id, kind=kind, content=content,
             valid_from=start, valid_to=end, precision=precision, author=author,
             source_type=source_type, source_quote=source_quote, source_ref=source_ref,
-            reason=reason, record_id=record_id, parent_id=parent_id),
-            ensure_ascii=False, sort_keys=True)
+            reason=reason, record_id=record_id, parent_id=parent_id)
+        if needs_confirmation:
+            request_data["needs_confirmation"] = True
+        payload = json.dumps(request_data, ensure_ascii=False, sort_keys=True)
         with self._transaction():
             previous = self.db.execute(
                 "SELECT revision_id,request_payload FROM revisions WHERE author=? AND request_id=?",
@@ -172,6 +206,92 @@ class Store:
                  timestamp(now), now.isoformat(), request_id, payload))
         return revision_id
 
+    def save_owner(self, **payload):
+        """Save explicit owner input atomically; never expose to assistants."""
+        payload["author"] = "local-owner"
+        return self.save_confirmed(actor="local-owner", decision_reason="本人直接保存", **payload)
+
+    def save_confirmed(self, *, actor, decision_reason, **payload):
+        """Commit a direct statement and its acceptance atomically."""
+        with self._transaction():
+            revision_id = self.propose(**payload)
+            decision = self.db.execute(
+                "SELECT action FROM decisions WHERE revision_id=?", (revision_id,)
+            ).fetchone()
+            if decision:
+                if decision["action"] != "approved":
+                    raise Conflict("record was already rejected")
+            elif self.trust_status(self.revision(revision_id)["record_id"]) == "trusted":
+                self.decide(revision_id, approve=True, actor=actor, reason=decision_reason)
+            else:
+                revision = self.revision(revision_id)
+                head = self._head(revision["record_id"])
+                if revision["parent_id"] != (head["revision_id"] if head else None):
+                    raise Conflict("stale parent")
+        return revision_id
+
+    def trust_status(self, record_id):
+        row = self.db.execute("SELECT status FROM trust_events WHERE record_id=? ORDER BY sequence DESC LIMIT 1",
+                              (record_id,)).fetchone()
+        return row[0] if row else "trusted"
+
+    def trust_history(self, record_id):
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM trust_events WHERE record_id=? ORDER BY sequence", (record_id,))]
+
+    def _trust_timestamp(self):
+        at = timestamp(self.clock())
+        latest_trust = self.db.execute("SELECT MAX(recorded_at) FROM trust_events").fetchone()[0]
+        latest_decision = self.db.execute("SELECT MAX(decided_at) FROM decisions").fetchone()[0]
+        if any(latest and at < latest for latest in (latest_trust, latest_decision)):
+            raise StoreError("clock moved backwards; trust history cannot be backdated")
+        return at
+
+    def flag_untrusted(self, record_id, *, revision_id, reason, actor):
+        if not isinstance(reason, str) or not reason.strip() or not actor.strip():
+            raise ValueError("objection reason and actor required")
+        with self._transaction():
+            head = self._head(record_id)
+            if not head or head["revision_id"] != revision_id:
+                raise Conflict("record changed; refresh before disputing")
+            if self.trust_status(record_id) == "untrusted":
+                return
+            self.db.execute("INSERT INTO trust_events(record_id,revision_id,status,actor,reason,recorded_at) VALUES (?,?,?,?,?,?)",
+                (record_id, revision_id, "untrusted", actor, reason, self._trust_timestamp()))
+
+    def review_trust(self, record_id, *, revision_id, expected_head, expected_objection, reason=""):
+        """Owner-only approval; selects the exact current or pending revision."""
+        with self._transaction():
+            head = self._head(record_id)
+            if not head or head["revision_id"] != expected_head or self.trust_status(record_id) != "untrusted":
+                raise Conflict("review state changed")
+            if self.trust_history(record_id)[-1]["sequence"] != expected_objection:
+                raise Conflict("objection changed; refresh before reviewing")
+            selected = self.revision(revision_id)
+            if not selected or selected["record_id"] != record_id:
+                raise StoreError("revision does not belong to this record")
+            if selected["status"] == "pending":
+                self.decide(revision_id, approve=True, actor="local-owner", reason=reason)
+            elif revision_id != expected_head:
+                raise Conflict("review must select current or pending revision")
+            self.db.execute("INSERT INTO trust_events(record_id,revision_id,status,actor,reason,recorded_at) VALUES (?,?,?,?,?,?)",
+                (record_id, revision_id, "trusted", "local-owner", reason, self._trust_timestamp()))
+            # Unselected candidates cannot remain as ordinary approval tasks.
+            for row in self.db.execute("""SELECT r.revision_id FROM revisions r LEFT JOIN decisions d USING(revision_id)
+                    WHERE r.record_id=? AND d.revision_id IS NULL""", (record_id,)).fetchall():
+                self.decide(row[0], approve=False, actor="local-owner", reason="本人已选择其他版本")
+
+    def disputed(self, topic_id):
+        result = []
+        for row in self.db.execute("SELECT record_id FROM records WHERE topic_id=?", (topic_id,)):
+            record_id = row[0]
+            if self.trust_status(record_id) == "untrusted":
+                current = self.revision(self._head(record_id)["revision_id"])
+                result.append({"record_id": record_id, "current": current,
+                    "objection": self.trust_history(record_id)[-1],
+                    "candidates": [r for r in self.pending(topic_id) if r["record_id"] == record_id]})
+        return result
+
     def decide(self, revision_id, *, approve, actor, reason=""):
         """Trusted local-owner operation; never expose directly to assistants."""
         if not actor.strip():
@@ -194,7 +314,7 @@ class Store:
                 (revision_id, "approved" if approve else "rejected", actor, reason, at, now.isoformat()))
 
     def history(self, record_id):
-        return [dict(row) for row in self.db.execute("""
+        return [dict(row, trust_status=self.trust_status(record_id)) for row in self.db.execute("""
             SELECT r.*, rec.kind, rec.topic_id, COALESCE(d.action,'pending') AS status,
                    d.decided_at, d.sequence AS decision_sequence, d.actor AS decided_by, d.reason AS decision_reason,
                    CASE WHEN d.action='approved' THEN d.decided_at END AS approved_at
@@ -208,7 +328,8 @@ class Store:
         if end < start:
             raise ValueError("query end precedes start")
         cutoff = timestamp(as_of or self.clock())
-        # Choose the approved revision BEFORE filtering its valid-time interval.
+        # Revisions and trust events must use the same cutoff. Current authorization is
+        # enforced by callers, independently of this historical data snapshot.
         return [dict(row) for row in self.db.execute("""
             WITH ranked AS (
                 SELECT r.*, rec.topic_id,rec.kind,t.policy_id,d.decided_at AS approved_at,
@@ -216,10 +337,19 @@ class Store:
                 FROM revisions r JOIN records rec USING(record_id)
                 JOIN topics t USING(topic_id) JOIN decisions d USING(revision_id)
                 WHERE rec.topic_id=? AND d.action='approved' AND d.decided_at<=?
+            ), snapshot AS (
+                SELECT *, COALESCE((SELECT status FROM trust_events te
+                    WHERE te.record_id=ranked.record_id AND te.recorded_at<=?
+                    ORDER BY te.sequence DESC LIMIT 1),'trusted') AS trust_status,
+                    COALESCE((SELECT status FROM trust_events te
+                    WHERE te.record_id=ranked.record_id ORDER BY te.sequence DESC LIMIT 1),
+                    'trusted') AS current_trust_status
+                FROM ranked WHERE rank=1
             )
-            SELECT * FROM ranked WHERE rank=1 AND valid_from<=?
+            SELECT *, trust_status AS trust_status_at_time FROM snapshot
+            WHERE (? OR current_trust_status='trusted') AND valid_from<=?
             AND (valid_to IS NULL OR valid_to>=?) ORDER BY valid_from,record_id
-        """, (topic_id, cutoff, end, start))]
+        """, (topic_id, cutoff, cutoff, as_of is not None, end, start))]
 
     def topics(self):
         return [dict(row) for row in self.db.execute(
@@ -258,4 +388,4 @@ class Store:
             FROM revisions r JOIN records rec USING(record_id)
             LEFT JOIN decisions d USING(revision_id) WHERE r.revision_id=?
         """, (revision_id,)).fetchone()
-        return dict(row) if row else None
+        return dict(row, trust_status=self.trust_status(row["record_id"])) if row else None

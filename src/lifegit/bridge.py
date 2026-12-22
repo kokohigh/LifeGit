@@ -17,12 +17,29 @@ class AccessDenied(Exception):
 PUBLIC_FIELDS = (
     "topic_id", "record_id", "revision_id", "parent_id", "kind", "content",
     "valid_from", "valid_to", "precision", "source_type", "source_quote", "source_ref",
-    "author", "reason", "recorded_at", "approved_at", "status", "decided_at",
+    "author", "reason", "recorded_at", "approved_at", "status", "decided_at", "trust_status", "trust_status_at_time", "current_trust_status",
 )
 
 
 def public(row):
     return {name: row[name] for name in PUBLIC_FIELDS if name in row}
+
+
+PERMISSIONS = ("read", "read_history", "create", "revise", "dispute")
+
+
+def permissions(scope):
+    # Old pairings retain reads only; never infer new write powers from read access.
+    return {key: scope.get(key, scope.get("history", False) if key == "read_history" else False)
+            for key in PERMISSIONS}
+
+
+def history_permission(history, read_history):
+    if any(value is not None and type(value) is not bool for value in (history, read_history)):
+        raise ValueError("history permissions must be boolean")
+    if history is not None and read_history is not None and history != read_history:
+        raise ValueError("history and read_history disagree")
+    return read_history if read_history is not None else (history if history is not None else False)
 
 
 class Bridge:
@@ -36,14 +53,17 @@ class Bridge:
         self.grants.clear()
         self.challenges.clear()
 
-    def create(self, *, label, topic_ids, read=True, history=False, minutes=60):
+    def create(self, *, label, topic_ids, read=True, history=None, read_history=None,
+               create=False, revise=False, dispute=False, minutes=60):
         if not isinstance(label, str) or not label.strip() or len(label) > 100:
             raise ValueError("invalid assistant name")
         if (not isinstance(topic_ids, list) or not topic_ids
                 or any(not isinstance(t, str) for t in topic_ids)):
             raise ValueError("select at least one topic")
-        if type(read) is not bool or type(history) is not bool or (history and not read):
-            raise ValueError("history requires read permission")
+        history = history_permission(history, read_history)
+        powers = dict(read=read, read_history=history, create=create, revise=revise, dispute=dispute)
+        if any(type(value) is not bool for value in powers.values()) or (history and not read):
+            raise ValueError("permissions must be boolean; history requires read")
         if type(minutes) is not int or not 1 <= minutes <= 240:
             raise ValueError("grant lifetime must be 1–240 minutes")
         allowed = {topic["topic_id"] for topic in self.server.store.topics()}
@@ -52,7 +72,7 @@ class Bridge:
         token = secrets.token_urlsafe(32)
         grant_id = secrets.token_hex(12)
         grant = dict(grant_id=grant_id, label=label.strip(), topic_ids=sorted(set(topic_ids)),
-                     read=read, history=history, expires_at=time.time() + minutes * 60,
+                     **powers, history=history, expires_at=time.time() + minutes * 60,
                      deadline=time.monotonic() + minutes * 60,
                      author=f"assistant:{grant_id}:{label.strip()}")
         self.grants[token] = grant
@@ -60,8 +80,8 @@ class Bridge:
 
     @staticmethod
     def describe(grant):
-        return {key: grant[key] for key in
-                ("grant_id", "label", "topic_ids", "read", "history", "expires_at")}
+        return {**{key: grant[key] for key in ("grant_id", "label", "topic_ids", "expires_at")},
+                **permissions(grant), "history": permissions(grant)["read_history"]}
 
     def active(self):
         self.grants = {key: grant for key, grant in self.grants.items()
@@ -111,11 +131,13 @@ class Bridge:
             if set(arguments) - allowed:
                 raise ValueError("unknown timeline arguments")
             cutoff = arguments.get("as_of")
+            if cutoff is not None and not grant["read_history"]:
+                raise AccessDenied("历史快照需要历史读取权限。")
             rows = store.timeline(arguments["topic_id"], start=arguments.get("start"),
                 end=arguments.get("end"), as_of=datetime.fromisoformat(cutoff) if cutoff else None)
             result = {"records": [public(row) for row in rows]}
         elif tool == "get_history":
-            if set(arguments) != {"record_id"} or not grant["history"]:
+            if set(arguments) != {"record_id"} or not grant["read_history"]:
                 raise AccessDenied("该操作不在授权范围内。")
             self.check_topic(grant, store.record_topic(arguments["record_id"]))
             result = {"history": [public(row) for row in store.history(arguments["record_id"])]}
@@ -131,12 +153,15 @@ class Bridge:
             # Identity is supplied by the credential, never by model arguments.
             allowed = {"topic_id", "kind", "content", "valid_from", "valid_to", "precision",
                        "source_type", "source_quote", "source_ref", "reason", "request_id",
-                       "record_id", "parent_id"}
+                       "record_id", "parent_id", "needs_confirmation"}
             if set(arguments) - allowed:
                 raise ValueError("unsupported proposal fields")
             self.check_topic(grant, arguments["topic_id"])
             record_id = arguments.get("record_id")
             parent_id = arguments.get("parent_id")
+            required = "revise" if record_id else "create"
+            if not grant[required]:
+                raise AccessDenied("该操作不在授权范围内。")
             if record_id:
                 self.check_topic(grant, store.record_topic(record_id))
                 parent = store.revision(parent_id) if parent_id else None
@@ -144,9 +169,24 @@ class Bridge:
                     raise AccessDenied("修订必须引用此记录的已获批父版本。")
             elif parent_id:
                 raise ValueError("record_id required with parent_id")
-            revision_id = store.propose(**arguments, author=grant["author"])
+            # Deprecated needs_confirmation is accepted for older clients, but never gates new memories.
+            if "needs_confirmation" in arguments and type(arguments["needs_confirmation"]) is not bool:
+                raise ValueError("needs_confirmation must be boolean")
+            arguments = {key: value for key, value in arguments.items() if key != "needs_confirmation"}
+            revision_id = store.save_confirmed(**arguments, author=grant["author"],
+                actor=grant["author"], decision_reason="默认直接保存")
             row = store.revision(revision_id)
-            result = {"proposal": public(row), "message": "提案已保存，需本人在本地界面审批。"}
+            result = {"proposal": public(row), "message":
+                "该记忆已被用户提出异议，修改已保存，需本人审批后恢复可信。" if row["trust_status"] == "untrusted" else "已保存到时间线。"}
+        elif tool == "flag_untrusted":
+            if set(arguments) != {"record_id", "revision_id", "reason"}:
+                raise ValueError("record_id, revision_id and reason required")
+            self.check_topic(grant, store.record_topic(arguments["record_id"]))
+            if not grant["dispute"]:
+                raise AccessDenied("该操作需要异议权限。")
+            store.flag_untrusted(**arguments, actor=grant["author"])
+            result = {"record_id": arguments["record_id"], "trust_status": "untrusted",
+                      "message": "已标为不可信并移出正常时间线，只有本人审批可恢复可信。"}
         else:
             raise AccessDenied("该操作不在授权范围内。")
         # Recheck before returning data if a grant expired during the operation.
@@ -158,9 +198,11 @@ class Bridge:
             self._clients = self.server.keychain.clients(self.server.path)
         return self._clients
 
-    def pair(self, *, label, topic_ids, passphrase, read=True, history=False, minutes=60):
+    def pair(self, *, label, topic_ids, passphrase, read=True, history=None, read_history=None,
+             create=False, revise=False, dispute=False, minutes=60):
         # Reuse scope validation without issuing an active assistant lease.
-        temporary = self.create(label=label, topic_ids=topic_ids, read=read, history=history, minutes=minutes)
+        temporary = self.create(label=label, topic_ids=topic_ids, read=read, history=history,
+                                read_history=read_history, create=create, revise=revise, dispute=dispute, minutes=minutes)
         bootstrap = temporary["config"]["mcpServers"]["lifegit"]["env"]["LIFEGIT_TOKEN"]
         self.grants.pop(bootstrap)
         with Store(self.server.path, passphrase):
@@ -169,7 +211,7 @@ class Bridge:
         client_id = secrets.token_hex(12)
         titles = {t["topic_id"]: t["title"] for t in self.server.store.topics() if t["topic_id"] in topic_ids}
         client = dict(client_id=client_id, label=label.strip(), topic_ids=sorted(set(topic_ids)),
-                      titles=titles, read=read, history=history, minutes=minutes)
+                      titles=titles, **permissions(temporary), history=temporary["read_history"], minutes=minutes)
         clients = dict(self.clients())
         clients[hashlib.sha256(token.encode()).hexdigest()] = client
         self.server.keychain.remember(self.server.path, passphrase)
@@ -181,7 +223,8 @@ class Bridge:
         return {"client_id": client_id, "config": self.config(environment)}
 
     def paired_clients(self):
-        return [{key: c[key] for key in ("client_id", "label", "topic_ids", "read", "history", "minutes")}
+        return [{**{key: c[key] for key in ("client_id", "label", "topic_ids", "minutes")},
+                 **permissions(c), "history": permissions(c)["read_history"]}
                 for c in self.clients().values()]
 
     def unpair(self, client_id):
@@ -198,25 +241,28 @@ class Bridge:
         client = self.clients().get(hashlib.sha256(token.encode()).hexdigest())
         if not client:
             raise AccessDenied("客户端配对不可用或已撤销，请在本地界面配对一次。")
-        return client
+        return {**client, **permissions(client)}
 
     def pair_call(self, token, tool, arguments):
         client = self.identify(token)
         if tool == "access_info":
             if arguments:
                 raise ValueError("unexpected arguments")
-            return {key: client[key] for key in ("label", "topic_ids", "titles", "read", "history", "minutes")}
+            return {key: client[key] for key in ("label", "topic_ids", "titles", "history", "minutes", *PERMISSIONS)}
         if tool == "begin_access":
-            if set(arguments) - {"topic_ids", "read", "history", "minutes"}:
+            if set(arguments) - {"topic_ids", "history", "minutes", *PERMISSIONS}:
                 raise ValueError("unexpected access arguments")
             topics = arguments.get("topic_ids", client["topic_ids"])
-            read = arguments.get("read", client["read"])
-            history = arguments.get("history", client["history"] and read)
+            requested = {key: arguments.get(key, client[key]) for key in PERMISSIONS}
+            if "history" in arguments:
+                requested["read_history"] = history_permission(arguments["history"], arguments.get("read_history"))
+            elif "read_history" not in arguments and not requested["read"]:
+                requested["read_history"] = False
             minutes = arguments.get("minutes", client["minutes"])
             if (not isinstance(topics, list) or not topics or any(not isinstance(t, str) for t in topics)
-                    or not set(topics) <= set(client["topic_ids"]) or type(read) is not bool
-                    or type(history) is not bool or (read and not client["read"])
-                    or (history and (not read or not client["history"]))
+                    or not set(topics) <= set(client["topic_ids"])
+                    or any(type(value) is not bool or (value and not client[key]) for key, value in requested.items())
+                    or (requested["read_history"] and not requested["read"])
                     or type(minutes) is not int or not 1 <= minutes <= client["minutes"]):
                 raise AccessDenied("请求超出首次配对的权限上限。")
             self.challenges = {key: c for key, c in self.challenges.items() if c["deadline"] > time.monotonic()}
@@ -224,11 +270,13 @@ class Bridge:
                 raise AccessDenied("待确认请求过多，请稍后重试。")
             challenge = secrets.token_urlsafe(32)
             scope = dict(client_id=client["client_id"], topic_ids=sorted(set(topics)),
-                         read=read, history=history, minutes=minutes, deadline=time.monotonic()+120)
+                         **requested, history=requested["read_history"], minutes=minutes, deadline=time.monotonic()+120)
             self.challenges[challenge] = scope
             titles = "、".join(client["titles"][t] for t in scope["topic_ids"])
-            access = "提交提案" + ("、读取获批记录与来源" if read else "") + ("、读取版本历史" if history else "")
-            return {"challenge": challenge, "message": f"LifeGit 请求你确认本次访问。客户端：{client['label']}。主题：{titles}。操作：{access}。有效期：{minutes} 分钟。提交内容仍需本人审批。是否允许？"}
+            labels = dict(read="读取获批记录与来源", read_history="读取版本历史与历史快照",
+                          create="新增记忆", revise="修改记忆", dispute="记录用户异议")
+            access = "、".join(labels[key] for key in PERMISSIONS if requested[key]) or "仅列出授权主题"
+            return {"challenge": challenge, "message": f"LifeGit 请求你确认本次访问。客户端：{client['label']}。主题：{titles}。操作：{access}。有效期：{minutes} 分钟。记忆默认直接保存，仅在用户提出异议后标为不可信，由本人审批恢复。是否允许？"}
         if tool in {"complete_access", "cancel_access"}:
             if set(arguments) != {"challenge"}:
                 raise ValueError("challenge required")
@@ -245,8 +293,8 @@ class Bridge:
                 del secret
             lease_token = secrets.token_urlsafe(32)
             lease = dict(grant_id=secrets.token_hex(12), client_id=client["client_id"],
-                         label=client["label"], topic_ids=scope["topic_ids"], read=scope["read"],
-                         history=scope["history"], expires_at=time.time()+scope["minutes"]*60,
+                         label=client["label"], topic_ids=scope["topic_ids"], **permissions(scope),
+                         history=scope["read_history"], expires_at=time.time()+scope["minutes"]*60,
                          deadline=time.monotonic()+scope["minutes"]*60,
                          author=f"assistant:{client['client_id']}:{client['label']}")
             self.grants[lease_token] = lease
