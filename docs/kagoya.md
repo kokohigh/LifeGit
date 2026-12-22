@@ -53,3 +53,13 @@ sudo systemctl reload nginx
 配置样例在 `deploy/`。`nginx-http.conf` 只用于首次 ACME 验证，不提供应用页面；签发证书后使用 `nginx.conf`。续期通过 `/var/lib/lifegit-acme` 的 webroot 完成。共享 Nginx 修改必须先验证，再 reload，不停止其他站点。
 
 回滚仅切换代码链接并重启 LifeGit；不回滚个人数据库。自动备份恢复仍未实现；后续备份需要同时考虑 SQLCipher 文件、配对密文和主凭据恢复，不能认为单独复制 `master.cred` 就能在另一主机恢复。
+
+## 首次发布验证（2026-12-22）
+
+- 发布目录 `20261222-065628`，应用源码提交 `3b459c4`；后续文档提交不改变运行代码。
+- 本机和 Kagoya 均通过 36 项测试；SQLCipher、Linux 密文凭据、HTTPS Origin 与 Secure Cookie 均验证。
+- DNS 权威记录和公共 DNS 指向 Kagoya；HTTPS 首页、健康检查和 HTTP 跳转通过。Let’s Encrypt 证书有效期至 2027-03-22，续期 dry-run 通过。
+- 使用页面生成的 `uvx` 配置从 GitHub 实际安装适配器，完成真实 stdio MCP 初始化、本人确认、主题及时间线查询。重启服务器服务后，同一份配置再次确认后可访问。
+- 验收客户端已经撤销，云端只保留空的“电吉他”主题，没有导入本机个人记录。
+- 线上浏览器登录和配对界面检查通过，控制台无错误；Boat 首页及 `boat-api` / Nginx 服务状态正常。
+- 新增 DNS 可能被部分设备的系统解析器暂时缓存为不存在；若浏览器可打开而 Agent 报域名解析失败，等待缓存到期或刷新该设备的 DNS 缓存后重试。
