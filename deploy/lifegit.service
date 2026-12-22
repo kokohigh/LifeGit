@@ -1,0 +1,28 @@
+[Unit]
+Description=LifeGit personal memory service
+After=network.target
+
+[Service]
+Type=simple
+User=lifegit
+Group=lifegit
+WorkingDirectory=/opt/lifegit/current
+Environment=PYTHONUNBUFFERED=1
+LoadCredentialEncrypted=lifegit-master:/etc/lifegit/master.cred
+ExecStart=/opt/lifegit/current/.venv/bin/python -m lifegit.web --db /var/lib/lifegit/memory.db --port 8797 --origin https://lifegit.nextspark.online --secrets-file /var/lib/lifegit/credentials.enc --master-key-file %d/lifegit-master
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/lifegit
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

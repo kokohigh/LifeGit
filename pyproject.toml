@@ -7,10 +7,17 @@ name = "lifegit"
 version = "0.1.0"
 description = "Local, versioned personal memory store"
 requires-python = ">=3.12"
-dependencies = ["sqlcipher3>=0.7.0,<0.8"]
+dependencies = [
+    "cryptography>=51,<52",
+    "keyring>=25,<26",
+    "mcp>=1.30,<2",
+    "sqlcipher3>=0.7.0,<0.8",
+]
 
 [project.scripts]
 lifegit = "lifegit.cli:main"
+lifegit-web = "lifegit.web:main"
+lifegit-mcp = "lifegit.mcp_server:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10"]

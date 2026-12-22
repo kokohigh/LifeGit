@@ -195,10 +195,10 @@ class Store:
 
     def history(self, record_id):
         return [dict(row) for row in self.db.execute("""
-            SELECT r.*, COALESCE(d.action,'pending') AS status,
-                   d.decided_at, d.actor AS decided_by, d.reason AS decision_reason,
+            SELECT r.*, rec.kind, rec.topic_id, COALESCE(d.action,'pending') AS status,
+                   d.decided_at, d.sequence AS decision_sequence, d.actor AS decided_by, d.reason AS decision_reason,
                    CASE WHEN d.action='approved' THEN d.decided_at END AS approved_at
-            FROM revisions r LEFT JOIN decisions d USING(revision_id)
+            FROM revisions r JOIN records rec USING(record_id) LEFT JOIN decisions d USING(revision_id)
             WHERE r.record_id=? ORDER BY r.recorded_at,r.rowid
         """, (record_id,))]
 
@@ -220,3 +220,42 @@ class Store:
             SELECT * FROM ranked WHERE rank=1 AND valid_from<=?
             AND (valid_to IS NULL OR valid_to>=?) ORDER BY valid_from,record_id
         """, (topic_id, cutoff, end, start))]
+
+    def topics(self):
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM topics ORDER BY rowid")]
+
+    def pending(self, topic_id):
+        proposals = [dict(row) for row in self.db.execute("""
+            SELECT r.*, rec.topic_id, rec.kind FROM revisions r
+            JOIN records rec USING(record_id)
+            LEFT JOIN decisions d USING(revision_id)
+            WHERE rec.topic_id=? AND d.revision_id IS NULL
+            ORDER BY r.recorded_at,r.rowid
+        """, (topic_id,))]
+        for proposal in proposals:
+            head = self._head(proposal["record_id"])
+            proposal["current"] = head
+            proposal["stale"] = proposal["parent_id"] != (head["revision_id"] if head else None)
+        return proposals
+
+    def reviewed(self, topic_id):
+        return [dict(row) for row in self.db.execute("""
+            SELECT r.revision_id,r.record_id,r.content,d.action,d.decided_at
+            FROM revisions r JOIN records rec USING(record_id)
+            JOIN decisions d USING(revision_id) WHERE rec.topic_id=?
+            ORDER BY d.sequence DESC
+        """, (topic_id,))]
+
+    def record_topic(self, record_id):
+        row = self.db.execute("SELECT topic_id FROM records WHERE record_id=?", (record_id,)).fetchone()
+        return row[0] if row else None
+
+    def revision(self, revision_id):
+        row = self.db.execute("""
+            SELECT r.*,rec.topic_id,rec.kind,COALESCE(d.action,'pending') AS status,
+                   d.decided_at,CASE WHEN d.action='approved' THEN d.decided_at END AS approved_at
+            FROM revisions r JOIN records rec USING(record_id)
+            LEFT JOIN decisions d USING(revision_id) WHERE r.revision_id=?
+        """, (revision_id,)).fetchone()
+        return dict(row) if row else None
