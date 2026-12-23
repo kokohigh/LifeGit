@@ -3,20 +3,33 @@ const $ = selector => document.querySelector(selector);
 const token = $('meta[name="lifegit-token"]').content;
 let state = {locked: true, topics: []}, selected = null, rows = [], editing = null, requestId = null;
 let organization = {spaces: [], topics: []}, currentSpace = 'general';
+let actionTrigger = null;
+let stateRequest = 0, topicRequest = 0;
+document.addEventListener('click',event=>{actionTrigger=event.target.closest('button,summary,a') || document.activeElement;},true);
 const kinds = {event:'事件', observation:'观察', state:'状态'};
 const sources = {self_report:'本人自述', document:'文档', inference:'模型推测'};
 const statuses = {approved:'已生效', rejected:'已驳回', pending:'异议待审批'};
 let messageTimer;
+document.addEventListener('close',event=>{
+  const notice=$('#notice');
+  if(event.target instanceof HTMLDialogElement && notice && event.target.contains(notice)){
+    document.body.append(notice);notice.hidden=true;
+  }
+},true);
 function notify(message, error = false) {
   const node = $('#notice');
   (document.querySelector('dialog[open]') || document.body).append(node);
   node.textContent = message; node.className = error ? 'error' : ''; node.hidden = false;
-  clearTimeout(messageTimer); messageTimer = setTimeout(() => {node.hidden = true;}, 7000);
+  node.setAttribute('role',error ? 'alert' : 'status');
+  clearTimeout(messageTimer); if (!error) messageTimer = setTimeout(() => {node.hidden = true;}, 7000);
 }
 async function api(path, body) {
-  const response = await fetch(path, {method:body === undefined ? 'GET':'POST', cache:'no-store',
+  let response;
+  try { response = await fetch(path, {method:body === undefined ? 'GET':'POST', cache:'no-store',
     headers:{'X-LifeGit-Token':token, 'Content-Type':'application/json'},
-    body:body === undefined ? undefined : JSON.stringify(body)});
+    body:body === undefined ? undefined : JSON.stringify(body)}); }
+  catch (_) { throw new Error('无法连接记忆库。请检查本地服务或网络后重试，未提交的表单内容仍保留。'); }
+  if (!response.headers.get('Content-Type')?.includes('application/json')) throw new Error('记忆库服务暂时不可用，请稍后重试。');
   const data = await response.json();
   if (!response.ok) {
     if (response.status === 401) await loadState();
@@ -32,9 +45,19 @@ function element(tag, text, className) {
 }
 function button(text, action, className) {
   const node = element('button', text, className); node.type = 'button';
-  node.addEventListener('click', () => safe(action)); return node;
+  node.addEventListener('click', () => safe(async()=>{
+    if(node.closest('#account-menu'))$('#account-menu').open=false;
+    const hadFocus=document.activeElement===node;node.disabled=true;
+    try{await action();}finally{node.disabled=false;if(hadFocus && node.isConnected && document.activeElement===document.body && node.closest('dialog[open]'))node.focus();}
+  })); return node;
 }
 async function safe(action) {try {await action();} catch (error) {notify(error.message, true);}}
+async function formAction(form, action) {
+  if(form.getAttribute('aria-busy')==='true')return;
+  const controls=[...form.querySelectorAll('button')];
+  form.setAttribute('aria-busy','true');controls.forEach(node=>node.disabled=true);
+  try{await action();}finally{form.removeAttribute('aria-busy');controls.forEach(node=>node.disabled=false);}
+}
 function when(row) {
   if (row.precision === 'month') return row.valid_from.slice(0,7) + '（月份）';
   if (row.precision === 'range') return row.valid_from + ' 至 ' + (row.valid_to || '结束未知');
@@ -42,21 +65,28 @@ function when(row) {
 }
 function localTime(value) {return value ? new Date(value).toLocaleString('zh-CN', {hour12:false}) : '';}
 function clearMemory() {
+  stateRequest++; topicRequest++; actionTrigger=null;
   rows = []; editing = null; selected = null; requestId = null;
   for (const id of ['#timeline','#pending','#history-list','#topics','#reviewed']) $(id).replaceChildren();
   for (const dialog of document.querySelectorAll('dialog')) dialog.close();
   $('#record-form').reset(); $('#filters').reset(); $('#topic-form').reset();
+  $('#account-menu').open=false;
+  $('#memory-search').value = ''; $('#scope-summary').textContent = '';
   $('#mcp-config').value = ''; $('#config-section').hidden = true; $('#grants').replaceChildren(); $('#grant-topics').replaceChildren(); $('#paired-clients').replaceChildren(); $('#pairing-password').value = ''; $('#grant-form').reset(); $('#grant-history').disabled = false;
   $('#topic-name').textContent = '从一个主题开始';
   document.body.append($('#notice')); $('#notice').hidden = true;
 }
 async function loadState() {
-  state = await api('/api/state');
+  const request=++stateRequest, nextState=await api('/api/state');
+  if(request!==stateRequest)return;
+  state = nextState;
   $('#location-label').textContent = state.remote ? '云端加密记忆库' : '仅本机访问';
   document.title = state.remote ? 'LifeGit · 云端记忆库' : 'LifeGit · 本地记忆库';
   if (state.remote) $('#intro-copy').textContent = '记录新的经历，核对每一次纠正。原话、发生日期和确认过程，保存在你的云端加密记忆库。';
   $('#key-storage-hint').textContent = '口令保存在' + state.key_storage + '，并在你于客户端确认后解锁。只与会展示本人确认的可信客户端配对。';
   $('#connect-ai').hidden = state.locked;
+  $('#account-menu').hidden = !state.account_mode;
+  $('#account-identity').textContent = state.email || '';
   $('#gate').hidden = !state.locked; $('#workspace').hidden = state.locked; $('#lock').hidden = state.locked;
   if (state.locked) {
     clearMemory();
@@ -73,21 +103,28 @@ async function loadState() {
     }
     return;
   }
-  organization = await api('/api/spaces');
+  const nextOrganization=await api('/api/spaces');
+  if(request!==stateRequest || state.locked)return;
+  organization = nextOrganization;
   const spaceFilter = $('#space-filter');
   spaceFilter.replaceChildren(...organization.spaces.map(s => {const o=element('option',s.title+(s.owner_only?'（仅本人）':'')+(s.archived?'（已归档）':''));o.value=s.space_id;return o;}));
   spaceFilter.value = currentSpace;
   const visibleTopics = organization.topics.filter(t => t.space_id === currentSpace);
   if (!visibleTopics.some(t => t.topic_id === selected)) selected = visibleTopics[0]?.topic_id || null;
   $('#topics').replaceChildren(...visibleTopics.map(topic => button(topic.title, async () => {
-    selected = topic.topic_id; $('#filters').reset(); await loadState();
+    selected = topic.topic_id; $('#filters').reset(); $('#memory-search').value = ''; await loadState();
   }, 'topic' + (topic.topic_id === selected ? ' active' : ''))));
   $('#new-record').disabled = !selected;
   $('#topic-name').textContent = state.topics.find(t => t.topic_id === selected)?.title || '从一个主题开始';
+  const space = organization.spaces.find(s => s.space_id === currentSpace);
+  $('#scope-summary').textContent = space?.owner_only ? '仅本人私密空间 · 无法向任何 Agent 分享' : space?.archived ? '已归档空间 · Agent 不可访问' : '当前空间：' + (space?.title || '') + '。Agent 按对象独立授权；在“分享与权限”中核对实际可见范围。';
+  for (const topic of document.querySelectorAll('#topics button')) if (topic.classList.contains('active')) topic.setAttribute('aria-current','page');
   await loadTopic();
 }
 async function loadTopic() {
+  const request=++topicRequest, topic=selected;
   if (!selected) {
+    rows = [];
     $('#timeline').replaceChildren(element('div','先在左侧创建主题，再添加第一条记录。','empty'));
     $('#pending').replaceChildren(element('div','有异议的记忆才会在这里等待本人审批。','empty'));
     $('#timeline-count').textContent = '0'; $('#pending-count').textContent = '0'; $('#reviewed').replaceChildren(); return;
@@ -97,6 +134,7 @@ async function loadTopic() {
   for (const key of ['start','end']) if (filters.get(key)) params.set(key, filters.get(key));
   if (filters.get('as_of')) params.set('as_of', new Date(filters.get('as_of')).toISOString());
   const data = await api('/api/topic?' + params);
+  if(request!==topicRequest || selected!==topic || state.locked)return;
   rows = data.timeline;
   $('#timeline-mode').textContent = filters.get('as_of') ? '历史快照：显示当时状态和当前状态' : '仅显示当前可信记忆';
   $('#reviewed').replaceChildren(...data.reviewed.map(row => {
@@ -104,27 +142,44 @@ async function loadTopic() {
     node.append(element('p', statuses[row.action] + '：' + row.content), button('查看历史', () => showHistory(row.record_id)));
     return node;
   }));
-  $('#timeline-count').textContent = String(rows.length);
+  renderTimeline();
   $('#pending-count').textContent = String(data.disputed.length);
-  $('#timeline').replaceChildren(...rows.map(renderRecord));
-  if (!rows.length) $('#timeline').append(element('div','这个查询范围内没有可信记录。添加记录或调整查询条件。','empty'));
   $('#pending').replaceChildren(...data.disputed.map(renderDispute));
   if (!data.disputed.length) $('#pending').append(element('div','没有待处理异议。记忆默认直接保存，无需逐条审批。','empty'));
 }
+function renderTimeline() {
+  const query = $('#memory-search').value.trim().toLocaleLowerCase();
+  const visible = rows.filter(row => !query || [row.content,row.source_quote,row.source_ref,when(row)].join(' ').toLocaleLowerCase().includes(query));
+  $('#timeline-count').textContent = String(visible.length);
+  $('#timeline').replaceChildren(...visible.map(renderRecord));
+  if (!visible.length) $('#timeline').append(element('div',query ? '没有匹配的记忆。试试其他关键词，或清除搜索后回顾全部记录。' : '这个日期范围内没有可信记忆。添加第一条记录，或调整回顾日期。','empty'));
+}
+$('#memory-search').addEventListener('input',renderTimeline);
+$('#directory-toggle').addEventListener('click',()=>{
+  const collapsed = $('.sidebar').classList.toggle('collapsed');
+  $('#directory-toggle').setAttribute('aria-expanded',String(!collapsed));
+  $('#directory-toggle').textContent = '空间与主题目录 ' + (collapsed ? '▸' : '▾');
+});
+document.addEventListener('pointerdown',event=>{if(!$('#account-menu').contains(event.target))$('#account-menu').open=false;});
+document.addEventListener('keydown',event=>{if(event.key==='Escape' && $('#account-menu').open && !document.querySelector('dialog[open]')){$('#account-menu').open=false;$('#account-menu summary').focus();}});
 function renderRecord(row) {
   const historical = Boolean($('#filters').elements.as_of.value);
   const node = element('article',undefined,'record');
+  node.dataset.recordId=row.record_id;
   node.append(element('div',when(row),'date'));
   const body = element('div',undefined,'record-body');
   const meta = element('div',undefined,'meta');
-  meta.append(element('span',kinds[row.kind],'badge'),element('span',sources[row.source_type]),element('span',row.author));
+  meta.append(element('span',kinds[row.kind],'badge'),element('span',sources[row.source_type]),element('span',row.author === 'local-owner' ? '本人记录' : row.author));
+  const visibility = row.visibility;
+  const scope = visibility ? [visibility.paired.length ? '配对可读：'+visibility.paired.join('、') : '',visibility.sessions.length ? '当前会话可读：'+visibility.sessions.join('、') : ''].filter(Boolean).join('；') || '当前仅本人可读' : '读取范围待核对';
+  const scopeNode = element('p',scope,'record-scope');
   const actions = element('div',undefined,'record-actions');
   actions.append(button('查看历史', () => showHistory(row.record_id)));
   actions.append(button('分享与权限', () => openPermissions('record',row.record_id)), button('移动记忆', () => openMove('record',row.record_id)));
   if (!historical) actions.append(button('纠正记录', () => openEditor(row)), button('提出异议', () => openDispute(row)));
   if (historical) meta.append(element('span', row.trust_status_at_time === 'untrusted' ? '当时不可信' : '当时可信', 'badge'),
     element('span', row.current_trust_status === 'untrusted' ? '当前不可信' : '当前可信', 'badge'));
-  body.append(meta,element('p',row.content),element('blockquote',row.source_quote,'quote'),
+  body.append(meta,element('p',row.content),element('blockquote',row.source_quote,'quote'),scopeNode,
     element('div','生效于 ' + localTime(row.approved_at),'hint'),actions);
   node.append(body); return node;
 }
@@ -241,18 +296,21 @@ $('#topic-form').addEventListener('submit',event => {event.preventDefault(); saf
 });});
 $('#new-record').addEventListener('click',() => openEditor());
 $('#record-form').elements.precision.addEventListener('change',updatePrecision);
-$('#record-form').addEventListener('submit',event => {event.preventDefault(); safe(async () => {
+$('#record-form').addEventListener('submit',event => {event.preventDefault(); safe(() => formAction($('#record-form'),async () => {
   const form = $('#record-form'); const payload = {topic_id:selected,request_id:requestId};
   for (const name of ['kind','author','content','valid_from','precision','source_type','source_ref','source_quote','reason']) payload[name] = form.elements[name].value;
   payload.valid_to = payload.precision === 'range' ? form.elements.valid_to.value || null : null;
   if (editing) {payload.record_id = editing.record_id; payload.parent_id = editing.revision_id;}
   const result = await api('/api/proposals',payload); $('#editor').close(); form.reset(); editing = null;
-  await loadTopic(); notify(result.trust_status === 'untrusted' ? '修订已保存，请在异议待审批区确认恢复可信。' : '已保存，记录已更新到时间线。');
-});});
+  await loadTopic(); $('#new-record').focus(); notify(result.trust_status === 'untrusted' ? '修订已保存，请在异议待审批区确认恢复可信。' : '已保存，记录已更新到时间线。');
+}));});
 $('#filters').addEventListener('submit',event => {event.preventDefault(); safe(loadTopic);});
-$('#reset-filters').addEventListener('click',() => {$('#filters').reset(); safe(loadTopic);});
+$('#reset-filters').addEventListener('click',() => {$('#filters').reset(); $('#memory-search').value=''; safe(loadTopic);});
 $('#refresh').addEventListener('click',() => safe(loadState));
 for (const node of document.querySelectorAll('[data-close]')) node.addEventListener('click',() => $('#'+node.dataset.close).close());
+for (const dialog of document.querySelectorAll('dialog')) {
+  const title=dialog.querySelector('h2');if(!title.id)title.id=dialog.id+'-title';dialog.setAttribute('aria-labelledby',title.id);
+}
 safe(loadState);
 // Observe auto-lock without keeping the vault alive merely by polling.
 setInterval(async () => {
@@ -294,6 +352,7 @@ async function loadGrants() {
     return node;
   }));
   if (!grants.length) $('#grants').append(element('p', '尚无有效授权。', 'hint'));
+  if (selected && !state.locked) await loadTopic();
 }
 $('#connect-ai').addEventListener('click', () => safe(async () => {
   $('#mcp-config').value = ''; $('#config-section').hidden = true;
@@ -309,7 +368,7 @@ $('#grant-read').addEventListener('change', () => {
   $('#grant-history').disabled = !$('#grant-read').checked;
   if (!$('#grant-read').checked) $('#grant-history').checked = false;
 });
-$('#grant-form').addEventListener('submit', event => {event.preventDefault(); safe(async () => {
+$('#grant-form').addEventListener('submit', event => {event.preventDefault(); safe(() => formAction($('#grant-form'),async () => {
   const identityOnly = $('#connection-mode').value === 'identity';
   const topic_ids = identityOnly ? [] : [...document.querySelectorAll('#grant-topics input:checked')].map(input => input.value);
   if (!topic_ids.length && !identityOnly) throw new Error('请至少选择一个主题，或选择仅配对身份。');
@@ -323,7 +382,7 @@ $('#grant-form').addEventListener('submit', event => {event.preventDefault(); sa
 
   $('#mcp-config').value = JSON.stringify(result.config, null, 2); $('#config-section').hidden = false;
   await loadGrants(); $('#mcp-config').focus(); $('#mcp-config').select();
-});});
+}));});
 $('#ai-dialog').addEventListener('close', () => {$('#pairing-password').value = ''; $('#mcp-config').value = ''; $('#config-section').hidden = true;});
 
 function updateConnectionMode() {
@@ -338,23 +397,32 @@ function updateConnectionMode() {
 $('#connection-mode').addEventListener('change', updateConnectionMode);
 
 function makeDialog(title) {
+  const opener=actionTrigger?.isConnected ? actionTrigger : document.activeElement;
+  const recordId=opener.closest('.record')?.dataset.recordId, actionLabel=opener.textContent;
   const d=element('dialog',undefined,'management-dialog'); const heading=element('div',undefined,'dialog-heading');
-  heading.append(element('h2',title),button('关闭',()=>d.close())); d.append(heading);
-  d.addEventListener('close',()=>d.remove()); document.body.append(d); return d;
+  const titleNode=element('h2',title);titleNode.id='dialog-'+crypto.randomUUID();d.setAttribute('aria-labelledby',titleNode.id);
+  heading.append(titleNode,button('关闭',()=>d.close())); d.append(heading);
+  d.addEventListener('close',()=>{
+    d.remove();
+    const replacement=recordId ? [...document.querySelectorAll('.record[data-record-id="'+CSS.escape(recordId)+'"] button')].find(b=>b.textContent===actionLabel) : null;
+    if(!state.locked)(opener.isConnected?opener:replacement || $('#new-record')).focus();
+  }); document.body.append(d); return d;
 }
 function selectField(label, entries) {
   const l=element('label',label), s=element('select');
   for(const [value,text] of entries){const o=element('option',text);o.value=value;s.append(o);}
   l.append(s);return [l,s];
 }
-$('#space-filter').addEventListener('change',()=>safe(async()=>{currentSpace=$('#space-filter').value;selected=null;await loadState();}));
+$('#space-filter').addEventListener('change',()=>safe(async()=>{currentSpace=$('#space-filter').value;selected=null;$('#memory-search').value='';$('#filters').reset();await loadState();}));
 $('#manage-spaces').addEventListener('click',()=>safe(async()=>{
   const d=makeDialog('空间与权限');
   d.append(element('p','空间用于分类。每个 Agent 独立授权；未授权内容不可见。仅本人私密空间无法分享。','hint'));
   for(const space of organization.spaces){
     const form=element('form'), label=element('label','空间名称'), title=element('input');title.value=space.title;title.required=true;title.maxLength=100;label.append(title);
+    const save=async()=>{if(!title.reportValidity())return;await api('/api/spaces',{space_id:space.space_id,title:title.value,archived:Boolean(space.archived)});d.close();await loadState();};
+    form.addEventListener('submit',event=>{event.preventDefault();safe(()=>formAction(form,save));});
     form.append(label,button(space.archived?'取消归档':'归档空间',async()=>{await api('/api/spaces',{space_id:space.space_id,title:title.value,archived:!space.archived});d.close();await loadState();}),
-      button('保存名称',async()=>{await api('/api/spaces',{space_id:space.space_id,title:title.value,archived:Boolean(space.archived)});d.close();await loadState();}),
+      button('保存名称',save),
       button('配置空间权限',()=>{d.close();return openPermissions('space',space.space_id);}));
     d.append(form,element('hr'));
   }
@@ -374,21 +442,25 @@ $('#move-topic').addEventListener('click',()=>safe(async()=>{if(!selected)throw 
 async function openPermissions(kind,target) {
   const {clients}=await api('/api/pairings');
   const d=makeDialog(kind==='record'?'仅分享这一条记忆':'访问权限');
+  const scope = kind==='record' ? rows.find(r=>r.record_id===target)?.content : kind==='topic' ? organization.topics.find(t=>t.topic_id===target)?.title : organization.spaces.find(s=>s.space_id===target)?.title;
+  const excerpt=scope ? Array.from(scope).slice(0,80).join('')+(Array.from(scope).length>80?'…':'') : '所选对象';
+  d.append(element('p',(kind==='record'?'单条记忆':kind==='topic'?'主题':'空间')+'：'+excerpt,'permission-context'));
   if(!clients.length){d.append(element('p','请先在“连接 AI”中为 Agent 创建独立配对身份。'));d.showModal();return;}
   const [cl,client]=selectField('Agent 配对身份',clients.map(c=>[c.client_id,c.label]));
   const [ml,mode]=selectField('访问方式',[['inherit','继承上级 / 原有授权'],['hidden','不可见（拒绝优先）'],['read','只读'],['write','读写']]);
   const actual=element('div',undefined,'permission-result');
   const refresh=async()=>{
     const result=await api('/api/permissions?'+new URLSearchParams({client_id:client.value,kind,target}));mode.value=result.mode;
-    actual.replaceChildren(element('h3','实际权限与来源'));
+    actual.replaceChildren(element('h3','已保存的实际权限与来源'));
     const labels={read:'读取',read_history:'历史',create:'新增',revise:'修改',dispute:'异议'};
     const render=(values)=>{for(const [power,value] of Object.entries(values))actual.append(element('p',labels[power]+'：'+(value[0]?'允许':'拒绝')+'；来源：'+value[1]));};
     if(kind==='space'){for(const [tid,values] of Object.entries(result.effective)){actual.append(element('h3',state.topics.find(t=>t.topic_id===tid)?.title||'主题'));render(values);}if(!Object.keys(result.effective).length)actual.append(element('p','空间暂无主题；规则将用于以后新建的主题。'));}
     else render(result.effective);
   };
   client.addEventListener('change',()=>safe(refresh));
-  const save=async(value)=>{await api('/api/permissions',{client_id:client.value,kind,target,mode:value});await refresh();notify('权限已更新，既有访问会话已结束。');};
-  d.append(cl,ml,element('p','显式不可见优先；下级读写不能突破上级只读。读写包含新增、修改与异议，不授予审批或历史。单条分享不会列出同级记忆或上级主题名称。撤权无法收回已经交付的副本。','hint'),
-    button('保存权限',()=>save(mode.value),'primary'),button('立即撤销访问',()=>save('hidden')),actual);
+  const save=async(value)=>{await api('/api/permissions',{client_id:client.value,kind,target,mode:value});await refresh();await loadTopic();notify('权限已更新，既有访问会话已结束。');};
+  const rules=element('details',undefined,'permission-rules');
+  rules.append(element('summary','授权规则与撤销说明'),element('p','显式不可见优先；下级读写不能突破上级只读。读写包含新增、修改与异议，不授予审批或历史。单条分享不会列出同级记忆或上级主题名称。修改权限会结束既有访问会话。撤权无法收回已经交付的副本。','hint'));
+  d.append(cl,ml,actual,rules,button('保存权限',()=>save(mode.value),'primary'),button('立即撤销访问',()=>save('hidden')));
   await refresh();d.showModal();
 }

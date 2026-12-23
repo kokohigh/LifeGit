@@ -21,3 +21,7 @@ __pycache__/
 *registration*.json
 *site-login*.json
 *recovery*.local.json
+
+# Screenshots are separately reviewed local attachments, never outgoing Git artifacts.
+/docs/ui-review/*.png
+/docs/ui-review/*.zip

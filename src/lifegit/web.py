@@ -204,9 +204,12 @@ class Handler(BaseHTTPRequestHandler):
             if not post and route == "/api/topic":
                 topic = query["id"][0]
                 cutoff = query.get("as_of", [None])[0]
-                return self.respond({"timeline": store.timeline(topic,
+                timeline = store.timeline(topic,
                     start=query.get("start", [None])[0], end=query.get("end", [None])[0],
-                    as_of=datetime.fromisoformat(cutoff) if cutoff else None),
+                    as_of=datetime.fromisoformat(cutoff) if cutoff else None)
+                for row in timeline:
+                    row['visibility'] = server.bridge.read_visibility(topic, row['record_id'])
+                return self.respond({"timeline": timeline,
                     "pending": store.pending(topic), "reviewed": store.reviewed(topic),
                     "disputed": store.disputed(topic)})
             if not post and route == "/api/history":

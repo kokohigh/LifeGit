@@ -91,6 +91,25 @@ class Bridge:
                        if grant["deadline"] > time.monotonic()}
         return [self.describe(grant) for grant in self.grants.values()]
 
+    def read_visibility(self, topic_id, record_id):
+        """Owner-facing current read scope, without credentials or session IDs."""
+        store = self.server.store
+        clients = list(self.clients().values())
+        paired = [client['label'] for client in clients
+                  if spaces.effective(store, client, topic_id, 'read', record_id)[0]]
+        self.active()  # Expire leases before describing current visibility.
+        sessions = []
+        for grant in self.grants.values():
+            if topic_id not in grant['topic_ids'] or not grant.get('read'):
+                continue
+            client = next((c for c in clients if c['client_id'] == grant.get('client_id')), None)
+            if grant.get('client_id') and client is None:
+                continue
+            identity = client or {**grant, 'client_id': 'temporary:' + grant['grant_id']}
+            if spaces.effective(store, identity, topic_id, 'read', record_id)[0]:
+                sessions.append(grant['label'])
+        return {'paired': sorted(set(paired)), 'sessions': sorted(set(sessions))}
+
     def revoke(self, grant_id):
         self.grants = {key: grant for key, grant in self.grants.items()
                        if grant["grant_id"] != grant_id}

@@ -2,6 +2,27 @@
 let csrf;
 const form = document.querySelector('#account-form');
 const notice = document.querySelector('#account-notice');
+form.setAttribute('aria-describedby','account-notice');
+function accountError(error) {
+  notice.setAttribute('role','alert');
+  notice.textContent=error instanceof TypeError || error instanceof SyntaxError ? '无法连接账号服务，请检查网络后重试。' : error.message;
+}
+function chooseMode(register) {
+  document.querySelector('#account-title').textContent=register?'创建独立记忆库':'登录记忆库';
+  document.querySelector('#invite-field').hidden=!register;
+  form.elements.invite.required=register;
+  let autocomplete='current-password';
+  if(register)autocomplete='new-password';
+  form.elements.password.autocomplete=autocomplete;
+  form.querySelector('button[value="login"]').hidden=register;
+  form.querySelector('button[value="register"]').hidden=!register;
+  document.querySelector('#mode-login').setAttribute('aria-pressed',String(!register));
+  document.querySelector('#mode-register').setAttribute('aria-pressed',String(register));
+  notice.textContent='';
+}
+document.querySelector('#mode-login').addEventListener('click',()=>chooseMode(false));
+document.querySelector('#mode-register').addEventListener('click',()=>chooseMode(true));
+chooseMode(location.pathname==='/register-access');
 async function bootstrap() {
   const response = await fetch('/auth/session', {cache:'no-store'});
   const session = await response.json();
@@ -15,7 +36,8 @@ form.addEventListener('submit', async event => {
   buttons.forEach(button => {button.disabled=true;});
   try {
     if (!csrf) await bootstrap();
-    const response = await fetch('/auth/' + event.submitter.value, {method:'POST',
+    const action=form.elements.invite.required?'register':'login';
+    const response = await fetch('/auth/' + action, {method:'POST',
       headers:{'Content-Type':'application/json','X-LifeGit-Token':csrf},
       body:JSON.stringify({email:form.elements.email.value,password:form.elements.password.value,
         invite:form.elements.invite.value})});
@@ -24,7 +46,7 @@ form.addEventListener('submit', async event => {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
     form.reset(); location.replace('/');
-  } catch (error) { notice.textContent=error.message; }
+  } catch (error) { accountError(error); }
   finally {buttons.forEach(button => {button.disabled=false;});}
 });
-bootstrap().catch(error => {notice.textContent=error.message;});
+bootstrap().catch(accountError);

@@ -36,6 +36,35 @@ def rule(server, cid, kind, target, mode):
     assert status == 200
 
 
+def test_owner_timeline_visibility_matches_read_rules_and_live_sessions(web):
+    """The UI must never describe a denied or expired Agent as a reader."""
+    import time
+    unlock(web)
+    tid = topic(web, '虚构旅行')
+    row = memory(web, tid, '虚构海边散步')
+    cid, token = agent(web, tid, '旅行助手')
+    def visibility():
+        return request(web, '/api/topic?id=' + tid)[1]['timeline'][0]['visibility']
+    assert visibility() == {'paired': ['旅行助手'], 'sessions': []}
+    lease = activate(web, token)
+    assert visibility() == {'paired': ['旅行助手'], 'sessions': ['旅行助手']}
+    assert bridge(web, lease, 'get_memory', {'record_id': row['record_id']})[0] == 200
+    # This metadata is strictly an owner view and is never sent to an Agent.
+    assert 'visibility' not in bridge(web, lease, 'get_memory', {'record_id': row['record_id']})[1]['record']
+    rule(web, cid, 'record', row['record_id'], 'hidden')
+    assert visibility() == {'paired': [], 'sessions': []}
+    assert bridge(web, lease, 'get_memory', {'record_id': row['record_id']})[0] == 403
+    temporary = request(web, '/api/grants', {'label': '临时回顾', 'topic_ids': [tid], 'read': True})[1]
+    assert visibility() == {'paired': [], 'sessions': ['临时回顾']}
+    grant_id = temporary['grant_id']
+    grant = next(g for g in web.bridge.grants.values() if g['grant_id'] == grant_id)
+    grant['deadline'] = time.monotonic() - 1
+    assert visibility() == {'paired': [], 'sessions': []}
+    private = topic(web, '虚构私密', 'owner')
+    assert memory(web, private, '仅本人虚构内容')['visibility'] == {'paired': [], 'sessions': []}
+    assert request(web, '/api/topic?id=' + tid, owner=False)[0] == 401
+
+
 def test_work_personal_agents_default_deny_single_share_and_immediate_revoke(web):
     unlock(web)
     work=topic(web,'Secret project','work')

@@ -228,7 +228,7 @@ class AccountHandler(Handler):
                 data = data.replace("if (state.locked) {", "document.title='LifeGit · 我的记忆库'; $('#location-label').textContent=state.email; if (state.locked) {")
                 data = data.replace("创建测试记忆库", "创建独立记忆库")
                 data = data.replace("设置口令后创建一个空的加密库", "设置至少 12 字符的独立口令后创建一个空的加密库")
-                data += "\nconst logout=button('退出账号',async()=>{await api('/auth/logout',{});location.href='/account';});document.querySelector('.header-actions').append(logout);\n"
+                data += "\nconst logout=button('退出账号',async()=>{await api('/auth/logout',{});location.href='/account';});document.querySelector('#account-menu .account-menu-items').append(logout);\n"
                 data += files("lifegit").joinpath("static", "sessions.js").read_text()
                 data += files('lifegit').joinpath('static', 'security.js').read_text()
                 data = data.replace("$('#pairing-password-label').hidden = !paired;", "$('#pairing-password-label').firstChild.textContent='账号密码（旧账号使用库口令）'; $('#pairing-password-label').hidden = !paired;")
