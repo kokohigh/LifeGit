@@ -1,62 +1,60 @@
-# 多用户账号系统
+# 多用户账号与邀请注册
 
-本公开旧功能分支提供隔离账号及 schema v2 数据库；以下仅描述本分支的行为，不作为当前 v3 服务的部署或恢复操作。
+当前版本以 `geng/feat-multi-user-account` 的 `2acc357` 为基线。注册只需邮箱、密码和一次性邀请码，不再出现管理员 HTTP Basic Auth 弹窗。邮箱仅是**未验证的登录名**：本版不发送邮件、不依赖 SMTP，不提供邮件验证、找回或密码重置接口。邀请码只能创建新账号，不能认领或重置已有账号。
 
-## 启动与使用
+## 使用
+
+管理员先在账号目录外生成恢复密钥环（已有文件禁止覆盖），通过环境变量显式指定：
 
 ```sh
-uv sync
-uv run lifegit-accounts --data-dir /tmp/lifegit-accounts-demo --port 8765
+uv run lifegit-account recovery-key-init --output /secure/lifegit-recovery.json
+export LIFEGIT_RECOVERY_KEY_FILE=/secure/lifegit-recovery.json
+uv run lifegit-account invite-create --data-dir /tmp/lifegit-accounts --hours 24
+uv run lifegit-accounts --data-dir /tmp/lifegit-accounts --port 8765
 ```
 
-打开 `http://127.0.0.1:8765`，以邮箱和至少 12 字符的账号密码注册。登录后，另外设置至少 12 字符的数据库口令，创建个人加密库。以后先登录账号，再输入数据库口令解锁。账号密码不能用于解密数据库。请分别保管两个凭据。
+外部密钥文件必须是普通文件、权限 0600 或 0400，且位于数据目录外。systemd 运行时凭据也可为 /run/credentials 下只读挂载的 root:root 0440；其他位置仍拒绝组可读文件。邀请码是随机 256 位秘密，仅在创建时输出一次；数据库仅存 SHA-256 摘要、过期时间、剩余次数和撤销标志。每码仅用一次，默认 24 小时，最长 30 天。管理员命令需要停止账号服务取得目录锁，在受信任终端运行；邀请码通过私人渠道交付，勿贴到公开文档或 shell 历史中。
 
-页面包含退出账号、锁库、管理会话、连接 AI。会话列表可撤销自己其他设备或当前设备的登录。退出撤销当前账号会话，并保守地锁定该账号所有浏览器的库、清除活动 AI 访问和待确认请求；其他浏览器仍可保留账号登录，但需要重新解锁。不会影响其他账号。
+打开首页或 `/register-access`，输入邮箱、至少 12 字符的密码和邀请码。注册原子兑换邀请码并自动创建独立空库；登录自动解锁。锁库后可输入账号密码重新解锁，也可退出重登。账号安全可修改密码；成功后所有旧浏览器会话和活动 AI 租约失效，重新登录后数据保持原样。永久 AI 配对保留，彻底取消请在连接 AI 中撤销。
 
-多用户服务没有 `--db` 参数，不读取 `~/.lifegit/test.db`、已有单用户云端库或旧钥匙串项。注册只创建账号元数据；即使首个账号注册，也没有任何自动导入。原 `lifegit --db ...`、`lifegit-web --db ...` 是受信任机器所有者的单用户工具，保留用于旧数据和回退，不应作为多租户公共入口。
+原本地单用户 CLI/Web/MCP 不变。多用户服务不读取默认旧库，不自动把旧云端库分配给首个注册者。
 
-接入反代时传 `--origin https://memory.example`；服务仍只监听 loopback，公开 origin 必须是 HTTPS。该模式使用 `__Host-`、`Secure` cookie。纯 HTTP 模式只用于本机测试，cookie 为端口隔离且没有 Secure。生产配置见 `deploy/lifegit-accounts.service.template` 与 `deploy/nginx-accounts.conf.template`；原单用户配置继续保留作参考和回退。
+## 密钥、权限与审计
 
-## 身份、解锁和隔离
+每个新账号有独立随机 256 位库秘密，SQLCipher 通过其成熟实现加密数据。库秘密不等于账号密码，改密无需重加密整库。两个独立封装均使用 cryptography AES-256-GCM，随机 96 位 nonce，AAD 绑定版本、用户 ID、用途，恢复封装额外绑定密钥版本；无法把其他账号的封装替换过来使用。密码封装使用随机 128 位盐及 scrypt（N=131072, r=8, p=1, 32 字节）；登录校验使用 Argon2id。实现依据 [cryptography AEAD 文档](https://cryptography.io/en/46.0.0/hazmat/primitives/aead/)。
 
-- `accounts.sqlite` 存储规范化邮箱、Argon2id 编码密码哈希、随机会话令牌的 SHA-256 摘要、独立 CSRF token、会话期限和登录限速。不会保存明文账号密码。
-- 用户 ID 为服务端生成的 128 位随机值。每账号 `<data-dir>/<user-id>/vault.db` 是单独的 SQLCipher 数据库，用独立数据库口令创建。SQLCipher 负责随机盐和密钥派生；不实现自制密码算法。
-- 所有业务路由在账号会话验证后选择固定的 Tenant，再复用既有 Store 和 Bridge。客户端没有选择路径或冒充账号的参数。主题、内容、版本历史、审批、争议、AI grant、MCP 配对、挑战和客户端状态全部落在对应 Tenant 或其库中。
-- 每个浏览器会话还须证明数据库口令，其他浏览器已解锁不会自动授予新会话访问。进程重启后登录元数据可保留，但解锁状态与活动 AI 授权清空。库闲置 15 分钟自动锁定。
-- 会话令牌随机 256 位，登录和注册成功时轮换令牌及 CSRF token，绝对期限 12 小时、闲置期限 30 分钟。Cookie 为 HttpOnly、SameSite=Strict、Path=/。账号页先通过同源 `/auth/session` 获取匿名会话和 CSRF token；所有浏览器 POST 需匹配 Origin 和 CSRF header。数据 GET 同样要求 CSRF header，不启用 CORS。Host 精确匹配配置 origin，保留 CSP 与 no-store。
-- 登录与注册共享持久化 15 分钟限速窗口：单邮箱最多 10 次，源 IP 最多 30 次。错误密码与不存在邮箱走同类 Argon2 校验。匿名会话签发每 IP 每 15 分钟最多 120 次。不信任 X-Forwarded-For；反代全部归为 loopback 会更保守，规模化前应使用可信代理与边缘限速。
-- MCP token 带有不可替换的账号命名空间；实际随机秘密只在对应 Bridge 内匹配，换前缀无效。配置不暴露库路径，不自动启动旧单用户服务。当前旧 MCP 客户端仍可使用原单用户服务；多用户模式需重新配对。
-- 长期配对是单独的、用户明确授权的能力：退出会结束现有租约和待确认请求，但保留配对。之后客户端仍可重新请求本人确认；彻底撤销应在连接 AI 中取消配对。MCP 的本人确认依赖受信任客户端，不抵御已经持有长期 token 的恶意客户端伪造确认。
-- 配对时用户显式提供的数据库口令和客户端元数据存入 `credentials.enc`，按固定用户库路径分区，使用成熟 Fernet 加密；本地服务首次启动生成 0600 的 `master.key`。未配对的口令仅存在解锁进程内存。账号目录 0700，敏感文件 0600。主密钥与密文同机存放，属于文件权限保护的服务端托管，并非端到端加密；服务器管理员可访问全部用户数据。
-- 目录锁禁止同时运行第二个账号服务或离线迁移进程。当前实现为单进程串行 HTTP 服务，避免跨线程共享 SQLCipher 连接，不支持多进程横向扩展。
+恢复封装使用账号目录外的密钥环；生产由 systemd `LoadCredential` 从 root 专用文件提供只读运行时凭据。数据库备份不包含恢复主密钥。账号目录 0700，数据库及密文 0600。配对元数据仍由独立 `credentials.enc` 与既有 master.key 保护；托管账号不再往该文件复制库秘密。服务器管理员仍可解密数据，这不是端到端加密。当前没有自助找回：服务器托管恢复封装只供密钥轮换及后续经审核的运维恢复设计使用，不提供无验证的重置捷径。
 
-## CLI
+审计表记录注册、登录成功/失败、邀请创建/撤销、改密和恢复密钥轮换的时间、事件及账号 ID，不保存密码、邀请码明文、密钥或记忆内容。审计和数据库在同机，不能抵御系统管理员篡改；需外部归档才能达到独立审计要求。
 
-CLI 通过与网页相同的账号认证和业务接口访问库，必须显式指定每账号独立的会话文件。口令用 getpass 输入，不放命令行或环境变量。
+应用是持有独占目录锁的串行 HTTP 服务。所有注册入口（Web、CLI、直接 HTTP、Accounts 方法）都需要有效邀请码。邀请码的限次更新、用户插入和审计同一 SQLite BEGIN IMMEDIATE 事务完成；失败回滚不消耗邀请码。加密库以私有临时文件创建并用不可覆盖硬链接发布，发布目录 fsync 后提交元数据；出错撤销发布。异常断电若发生在文件发布与元数据提交之间，可能遗留不属于任何账号的随机目录/临时密文；必须核对元数据后人工清理，绝不自动认领或覆盖。
+
+登录和注册共享持久化限速：每邮箱 10 次、源 IP 30 次/15 分钟，匿名 bootstrap 120 次/IP；配对、解锁与改密另限速。应用不信任代理头，Nginx 按真实客户端 IP 限速，应用层反代用户共享 loopback 限额，偏保守。Origin、Host、CSRF、Secure/HttpOnly/SameSite cookie 和会话轮换保持。账号 ID 固定选择 Tenant，主题、历史、审批、grants、配对、挑战和 MCP token 均隔离。
+
+## CLI 与邀请管理
 
 ```sh
-uv run lifegit-account --url http://127.0.0.1:8765 --session-file /tmp/alice-session.json register alice@example.com
-uv run lifegit-account --session-file /tmp/alice-session.json unlock
+uv run lifegit-account --session-file /tmp/alice-session.json register alice@example.com
+uv run lifegit-account --session-file /tmp/alice-session.json login alice@example.com
 uv run lifegit-account --session-file /tmp/alice-session.json state
-uv run lifegit-account --session-file /tmp/alice-session.json call /api/topics --json-file topic.json
-uv run lifegit-account --session-file /tmp/alice-session.json call /api/pairings
+uv run lifegit-account --session-file /tmp/alice-session.json change-password
 uv run lifegit-account --session-file /tmp/alice-session.json logout
 ```
 
-`topic.json` 示例：`{"title":"临时测试"}`。其他设备已有账号用 `login email`。`call /api/...` 默认 GET，传 `--json-file` 则 POST。文件包含有效 cookie 和 CSRF token，权限 0600，等同登录凭据，禁止共享；退出后令牌在服务器撤销。CLI 不跟随 HTTP 重定向，不把私有请求发给环境代理，并校验会话文件的服务器 origin。`lifegit --db` 是本机所有者工具，可直接操作自己掌握路径和口令的库，不能提供给不受信任 SaaS 租户作为服务器 shell。
+远端加 `--url https://memory.example`。密码和邀请码均交互隐藏输入，不传命令行。会话文件 0600，各账号分开。默认新库自动解锁，无需额外 unlock；锁库后 unlock 输入账号密码，旧账号则输入原库口令。
 
-## 版本与恢复边界
+离线邀请管理：`invite-list --data-dir PATH` 只显示摘要及状态；`invite-revoke --data-dir PATH --digest DIGEST` 撤销指定码。撤销不影响已注册账号。没有邀请码恢复已有账号或更改别人邮箱的接口。
 
-本公开旧功能分支使用 schema v2，仍为独立账号密码与数据库口令模式，不提供当前安全发布版的邀请制或 v3 空间权限。旧库导入属于过时流程，本指南不再提供相应操作命令；不要将旧入口用于当前生产。
+## 既有账号和记忆写入
 
-需要恢复时先停止服务并保留完整数据、账号元数据、配对文件和全部密钥，使用匹配该数据库版本的修复程序向前恢复。禁止将本分支连接到 v3 库，也不得用旧快照覆盖新增数据。恢复备份必须另经本人明确决定并在隔离环境验证，见 [通用指南](kagoya.md#schema-v3-兼容边界)。
+手动旧库迁移及导入功能已移除，Web、API 和 CLI 均不再提供入口。既有库和备份不被修改或删除；原有旧账号仍用原账号密码登录、原库口令解锁，已经使用托管库的账号仍自动解锁。旧账号的密码修改仍不受支持，不提供绕过现密码的重置。
 
-## 验证与限制
+新注册账号自动创建独立空库，登录后可在网页重新写入记忆，或正常配对 AI/MCP 后按授权写入。内部必要的 SQLCipher/schema 版本升级继续保留，不属于用户手动导入功能。正常备份恢复及密钥轮换保持。
 
-自动测试使用 pytest 临时目录、虚构邮箱和口令，不读取真实资料或凭据。新增集成测试覆盖：账号哈希、邮箱规范化与重复注册、匿名及轮换会话、CSRF/Origin、登录限速、独立解锁、双用户数据/历史/审批/异议隔离、AI 授权及配对隔离、MCP 前缀替换拒绝、退出后旧会话/租约/挑战失效、会话到期和撤销、CLI 会话权限及复用、离线目录锁、旧库保留及副本重新加密。原 51 项 Store、CLI、Web、MCP 与部署配置测试全部继续运行。
+## 密钥轮换、备份与回退
 
-浏览器使用临时目录与虚构账号，实际走通注册 → 独立建库 → 创建主题 → 退出回到登录页，以及重新登录 → 管理会话 → 撤销当前会话回到登录页，未接触已有账号或数据库。测试服务、浏览器页和专用临时目录已关闭清理。
+停止服务后，完整备份账号目录（含 accounts.sqlite、所有库、credentials.enc、master.key），记录发布目录和配置；恢复密钥环单独备份到 root 专用 0700 目录，文件 0600，并安排另一个受控介质的离线备份。只备份数据库或只备份密钥均不足。备份应实际解包校验完整性，在隔离目录用合成账号演练密码登录、自动解锁和两种封装恢复；不要在真实库上测试重置。
 
-最终验证：`uv run pytest -q` **62 passed in 8.35s**（原有 51 项 + 新增 11 项）；`git diff --check` 通过；`node --check src/lifegit/static/account.js` 与 `node --check src/lifegit/static/sessions.js` 通过；两个新增 CLI 的 `--help` 均可运行。额外验证了实际加密配对凭据在服务重启后的双账号隔离和重新授权。
+轮换时向密钥环 keys 添加新随机 32 字节密钥，切换 active，保留旧版本。加载包含全部旧密钥的新环，执行 `recovery-rotate --data-dir PATH`，该操作在单个事务中重封装所有库秘密并写审计，不改变 SQLCipher 文件和密码封装。验证全部恢复封装后再重启。旧备份仍需旧密钥；不得仅因线上轮换成功就销毁旧密钥。当前无自动备份调度、外部 KMS 或不可篡改审计。
 
-当前不含邮箱所有权验证、密码重置/修改、MFA、账号删除、应用内邀请制、审计日志、配额、共享协作、跨设备数据库同步、生产 WSGI/ASGI 服务或外部密钥管理。注册错误会提示邮箱不可用，尚未隐藏注册枚举。生产 Nginx 在注册入口及接口增加独立管理员口令门槛，并限制认证请求；服务仍是单进程，所有反代用户共享应用 IP 限额，不能视作大规模公开 SaaS 或已经通过独立安全审计。
+当前版使用 schema v3。异常时停止服务，完整保留当前数据与密钥，使用兼容 v3 和当前权限模型的修复版本向前恢复；禁止将旧代码接到升级后的库，禁止用旧快照覆盖新增数据。不要重新启用旧库手动迁移入口。受控恢复必须另经本人明确决定并先在隔离环境验证，详见 [通用恢复指南](kagoya.md#schema-v3-安全恢复)。

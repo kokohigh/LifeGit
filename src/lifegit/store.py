@@ -83,8 +83,11 @@ class Store:
                     "schema.sql").read_text() + "\nCOMMIT;")
             elif version == 1:
                 self._migrate_v2()
-            elif version != 2:
+            elif version not in (2, 3):
                 raise StoreError(f"unsupported schema version: {version}")
+            if create or version in (1, 2):
+                from .spaces import initialize
+                initialize(self)
         except Exception as exc:
             self.db.close()
             if isinstance(exc, StoreError):
@@ -144,6 +147,8 @@ class Store:
         topic_id = topic_id or str(uuid4())
         with self._transaction():
             self.db.execute("INSERT INTO topics VALUES (?,?,?)", (topic_id, title, policy_id))
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='topic_spaces'").fetchone():
+                self.db.execute("INSERT INTO topic_spaces VALUES (?, 'general')", (topic_id,))
         return topic_id
 
     def _head(self, record_id):

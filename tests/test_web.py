@@ -219,7 +219,8 @@ def test_real_stdio_mcp_session(web):
                 await session.initialize()
                 tools = (await session.list_tools()).tools
                 assert {tool.name for tool in tools} == {
-                    'list_topics','get_timeline','get_history','get_proposal','propose_change','flag_untrusted'}
+                    'list_topics','get_timeline','get_history','get_proposal','propose_change','flag_untrusted',
+                    'search_memories','get_memory','summarize_memories'}
                 proposal_tool = next(tool for tool in tools if tool.name == 'propose_change')
                 assert 'author' not in proposal_tool.inputSchema['properties']
                 topics = await session.call_tool('list_topics', {})
@@ -231,6 +232,12 @@ def test_real_stdio_mcp_session(web):
                 assert not result.isError
                 proposal = json.loads(result.content[0].text)['proposal']
                 assert proposal['status'] == 'approved'
+                searched = await session.call_tool('search_memories', {'query':'80 BPM'})
+                assert json.loads(searched.content[0].text)['count'] == 1
+                detail = await session.call_tool('get_memory', {'record_id':proposal['record_id']})
+                assert json.loads(detail.content[0].text)['record']['revision_id'] == proposal['revision_id']
+                summary = await session.call_tool('summarize_memories', {})
+                assert '80 BPM' in json.loads(summary.content[0].text)['summary']
                 timeline = await session.call_tool('get_timeline', {'topic_id':topic})
                 assert len(json.loads(timeline.content[0].text)['records']) == 1
                 result = await session.call_tool('get_timeline', {'topic_id':topic})

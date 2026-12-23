@@ -4,15 +4,39 @@ import http.client
 import json
 import threading
 import time
+import secrets
 from importlib.resources import files
 
 import pytest
 
 from lifegit.accounts import Accounts, AuthenticationError
-from lifegit.account_cli import OwnerClient, import_legacy
+from lifegit.account_cli import OwnerClient
 from lifegit.saas import AccountServer
 from lifegit.store import Store, StoreError
 from test_web import MemoryKeychain
+from lifegit.recovery import encode
+
+
+@pytest.fixture(autouse=True)
+def recovery_config(tmp_path, monkeypatch):
+    key = tmp_path.parent / (tmp_path.name + '-recovery.json')
+    key.write_text(json.dumps({'active': 'test', 'keys': {'test': encode(secrets.token_bytes(32))}}))
+    key.chmod(0o600)
+    monkeypatch.setenv('LIFEGIT_RECOVERY_KEY_FILE', str(key))
+
+
+def managed_key(root, uid):
+    accounts = Accounts(root)
+    try:
+        return accounts.managed_key(uid, 'account secret 12345')
+    finally:
+        accounts.close()
+
+
+def legacy_user(accounts, email, password):
+    uid = secrets.token_hex(16)
+    accounts.db.execute("INSERT INTO users(id,email,password,verified) VALUES (?,?,?,1)", (uid, accounts.email(email), accounts.hasher.hash(password)))
+    return uid
 
 
 class Browser:
@@ -44,7 +68,8 @@ class Browser:
     def register(self, email):
         assert self.request("/auth/session")[0] == 200
         old = self.cookie
-        assert self.request("/auth/register", {"email": email, "password": "account secret 12345"})[0] == 200
+        legacy_user(self.server.accounts, email, "account secret 12345")
+        assert self.request("/auth/login", {"email": email, "password": "account secret 12345"})[0] == 200
         assert old != self.cookie
         assert self.request("/auth/session")[0] == 200
 
@@ -190,7 +215,8 @@ def test_remote_secure_cookie(tmp_path):
 def test_cli_account_sessions(saas, tmp_path):
     a = OwnerClient(saas.origin, tmp_path / "session.json")
     a.call("/auth/session")
-    a.call("/auth/register", {"email": "cli@example.com", "password": "account secret 12345"})
+    legacy_user(saas.accounts, "cli@example.com", "account secret 12345")
+    a.call("/auth/login", {"email": "cli@example.com", "password": "account secret 12345"})
     a.call("/auth/session")
     a.save()
     assert (a.path.stat().st_mode & 0o777) == 0o600
@@ -203,35 +229,10 @@ def test_cli_account_sessions(saas, tmp_path):
         a.call("/api/state")
 
 
-def test_explicit_legacy_import_preserves_source_and_rekeys(tmp_path):
-    old = tmp_path / "legacy.db"
-    with Store(old, "old vault secret", create=True) as store:
-        topic = store.create_topic("old topic", policy_id="owner")
-        store.save_owner(topic_id=topic, kind="event", content="retained original", valid_from="2026-01-01",
-                         source_type="self_report", source_quote="retained original", request_id="legacy")
-    original = old.read_bytes()
-    root = tmp_path / "accounts"
-    accounts = Accounts(root)
-    uid = accounts.register("migrate@example.com", "account secret 12345")
-    accounts.close()
-    result = import_legacy(root, "migrate@example.com", "account secret 12345", old, "old vault secret", "new independent secret")
-    assert result["account_id"] == uid
-    assert old.read_bytes() == original
-    with Store(root / uid / "vault.db", "new independent secret") as migrated:
-        assert migrated.timeline(topic)[0]["content"] == "retained original"
-    with Store(old, "old vault secret") as legacy:
-        assert legacy.timeline(topic)[0]["content"] == "retained original"
-    with pytest.raises(StoreError):
-        Store(root / uid / "vault.db", "old vault secret")
-    with pytest.raises(ValueError, match="已有数据库"):
-        import_legacy(root, "migrate@example.com", "account secret 12345", old, "old vault secret", "new independent secret")
-    assert old.read_bytes() == original
-
-
 def test_directory_lock_and_account_hash(tmp_path):
     accounts = Accounts(tmp_path)
     try:
-        accounts.register("me@example.com", "account secret 12345")
+        legacy_user(accounts, "me@example.com", "account secret 12345")
         assert accounts.db.execute("SELECT password FROM users").fetchone()[0].startswith("$argon2id$")
         with pytest.raises(ValueError, match="正被使用"):
             Accounts(tmp_path)
@@ -241,33 +242,6 @@ def test_directory_lock_and_account_hash(tmp_path):
         accounts.close()
 
 
-def test_v1_import_migrates_only_copy_and_failed_import_is_retryable(tmp_path):
-    from sqlcipher3 import dbapi2 as sql
-    old = tmp_path / "v1.db"
-    schema = files("lifegit").joinpath("schema.sql").read_text().split("CREATE TABLE trust_events")[0]
-    db = sql.connect(str(old), isolation_level=None)
-    db.execute("PRAGMA key='v1 original key'")
-    db.executescript(schema + "PRAGMA user_version=1;")
-    db.close()
-    original = old.read_bytes()
-    root = tmp_path / "accounts"
-    accounts = Accounts(root)
-    uid = accounts.register("v1@example.com", "account secret 12345")
-    accounts.close()
-    with pytest.raises(StoreError):
-        import_legacy(root, "v1@example.com", "account secret 12345", old, "wrong key", "new independent key")
-    assert not (root / uid / "vault.db").exists()
-    assert not list((root / uid).glob(".import-*"))
-    import_legacy(root, "v1@example.com", "account secret 12345", old, "v1 original key", "new independent key")
-    assert original == old.read_bytes()
-    with Store(root / uid / "vault.db", "new independent key") as migrated:
-        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 2
-    db = sql.connect(str(old))
-    db.execute("PRAGMA key='v1 original key'")
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 1
-    db.close()
-
-
 def test_encrypted_pairing_credentials_survive_restart_per_account(tmp_path):
     from lifegit.bridge import AccessDenied
     root = tmp_path / "service"
@@ -275,7 +249,7 @@ def test_encrypted_pairing_credentials_survive_restart_per_account(tmp_path):
     try:
         users = []
         for name in ("alice", "bob"):
-            uid = server.accounts.register(name+"@example.com", "account secret 12345")
+            uid = legacy_user(server.accounts, name+"@example.com", "account secret 12345")
             tenant = server.tenant(uid)
             key = name+" separate vault key"
             tenant.store = Store(tenant.path, key, create=True)

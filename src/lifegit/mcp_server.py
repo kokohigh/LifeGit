@@ -161,7 +161,7 @@ class BridgeClient:
 def create_mcp(client):
     mcp = FastMCP("LifeGit", instructions=(
         "个人记忆版本库。配对客户端首次访问时会向用户发出确认请求，不得自动代替用户确认。"
-        "先 list_topics，在授权范围内直接保存记忆，无需逐条审批，自述、文档和推断均适用。"
+        "先 list_topics；单条分享可用 search_memories 发现获准记录。仅在授权范围内保存记忆。"
         "保留原话及来源，推断标为 inference，不编造缺失信息或把推断写成用户原话。"
         "新的经历不填 record_id/parent_id；纠正先 get_timeline 获取记录和版本编号。"
         "仅在用户明确提出异议时调用 flag_untrusted，reason 保留用户异议原话；不能自行恢复可信。"
@@ -199,8 +199,23 @@ def create_mcp(client):
 
     @mcp.tool()
     async def list_topics(ctx: Context) -> dict:
-        """列出本人授权给当前助手的主题；不会列出其他主题。"""
+        """列出获准主题；单条分享另在 shared_records 返回，不暴露上级名称或同级内容。"""
         return await client.invoke(ctx, "list_topics", {})
+
+    @mcp.tool()
+    async def search_memories(ctx: Context, query: str = '', topic_id: str | None = None, limit: int = 50) -> dict:
+        """搜索当前获准读取的可信记忆，也可发现单条分享。计数仅为本次返回条数，最多 100 条。"""
+        return await client.invoke(ctx, 'search_memories', dict(query=query,topic_id=topic_id,limit=limit))
+
+    @mcp.tool()
+    async def get_memory(record_id: str, ctx: Context) -> dict:
+        """读取一条当前获准的可信记忆；不包含未授权主题名称或同级内容。"""
+        return await client.invoke(ctx,'get_memory',dict(record_id=record_id))
+
+    @mcp.tool()
+    async def summarize_memories(ctx: Context, query: str = '', topic_id: str | None = None, limit: int = 50) -> dict:
+        """返回获准记忆的带日期摘录和来源记录，最多 100 条；不生成或缓存额外推断。"""
+        return await client.invoke(ctx,'summarize_memories',dict(query=query,topic_id=topic_id,limit=limit))
 
     @mcp.tool()
     async def get_timeline(topic_id: str, ctx: Context, start: str | None = None, end: str | None = None,

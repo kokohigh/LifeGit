@@ -189,7 +189,7 @@ def test_v1_upgrade_saves_pending_and_preserves_conflicts(tmp_path):
     stale = propose(legacy, 'stale', record_id=rid,parent_id=first,reason='冲突')
     legacy.close()
     with Store(path, 'legacy-key', clock=lambda: at(9)) as upgraded:
-        assert upgraded.db.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert upgraded.db.execute('PRAGMA user_version').fetchone()[0] == 3
         assert upgraded.revision(pending)['status'] == 'approved'
         assert upgraded.revision(stale)['status'] == 'rejected'
         assert upgraded.pending('T1') == []

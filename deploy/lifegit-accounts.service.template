@@ -8,6 +8,8 @@ User=@SERVICE_USER@
 Group=@SERVICE_GROUP@
 WorkingDirectory=@APP_ROOT@
 Environment=PYTHONUNBUFFERED=1
+Environment=LIFEGIT_RECOVERY_KEY_FILE=%d/lifegit-recovery
+LoadCredential=lifegit-recovery:@RECOVERY_KEY_FILE@
 ExecStart=@APP_ROOT@/.venv/bin/python -m lifegit.saas --data-dir @ACCOUNTS_DATA_DIR@ --port @APP_PORT@ --origin @PUBLIC_ORIGIN@
 Restart=on-failure
 RestartSec=3

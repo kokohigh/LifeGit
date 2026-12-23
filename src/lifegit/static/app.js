@@ -2,6 +2,7 @@
 const $ = selector => document.querySelector(selector);
 const token = $('meta[name="lifegit-token"]').content;
 let state = {locked: true, topics: []}, selected = null, rows = [], editing = null, requestId = null;
+let organization = {spaces: [], topics: []}, currentSpace = 'general';
 const kinds = {event:'事件', observation:'观察', state:'状态'};
 const sources = {self_report:'本人自述', document:'文档', inference:'模型推测'};
 const statuses = {approved:'已生效', rejected:'已驳回', pending:'异议待审批'};
@@ -64,10 +65,21 @@ async function loadState() {
     $('#unlock-submit').textContent = state.exists ? '解锁数据库' : '创建并解锁';
     $('#confirmation-label').hidden = state.exists; $('#confirmation').required = !state.exists;
     $('#gate-hint').textContent = state.exists ? '输入这个数据库的口令继续。15 分钟无操作后自动锁定。' : '此路径还没有数据库。设置口令后创建一个空的加密库，请妥善保管口令。';
+    if (state.account_mode && state.managed) {
+      $('#gate-hint').textContent='输入账号密码重新解锁，或退出后重新登录。';
+      $('#password').closest('label').firstChild.textContent='账号密码';
+    } else if (state.account_mode && !state.exists) {
+      $('#gate-hint').textContent='此账号尚未建库。可设置独立口令创建空库，再重新写入记忆。';
+    }
     return;
   }
-  if (!state.topics.some(t => t.topic_id === selected)) selected = state.topics[0]?.topic_id || null;
-  $('#topics').replaceChildren(...state.topics.map(topic => button(topic.title, async () => {
+  organization = await api('/api/spaces');
+  const spaceFilter = $('#space-filter');
+  spaceFilter.replaceChildren(...organization.spaces.map(s => {const o=element('option',s.title+(s.owner_only?'（仅本人）':'')+(s.archived?'（已归档）':''));o.value=s.space_id;return o;}));
+  spaceFilter.value = currentSpace;
+  const visibleTopics = organization.topics.filter(t => t.space_id === currentSpace);
+  if (!visibleTopics.some(t => t.topic_id === selected)) selected = visibleTopics[0]?.topic_id || null;
+  $('#topics').replaceChildren(...visibleTopics.map(topic => button(topic.title, async () => {
     selected = topic.topic_id; $('#filters').reset(); await loadState();
   }, 'topic' + (topic.topic_id === selected ? ' active' : ''))));
   $('#new-record').disabled = !selected;
@@ -108,6 +120,7 @@ function renderRecord(row) {
   meta.append(element('span',kinds[row.kind],'badge'),element('span',sources[row.source_type]),element('span',row.author));
   const actions = element('div',undefined,'record-actions');
   actions.append(button('查看历史', () => showHistory(row.record_id)));
+  actions.append(button('分享与权限', () => openPermissions('record',row.record_id)), button('移动记忆', () => openMove('record',row.record_id)));
   if (!historical) actions.append(button('纠正记录', () => openEditor(row)), button('提出异议', () => openDispute(row)));
   if (historical) meta.append(element('span', row.trust_status_at_time === 'untrusted' ? '当时不可信' : '当时可信', 'badge'),
     element('span', row.current_trust_status === 'untrusted' ? '当前不可信' : '当前可信', 'badge'));
@@ -223,7 +236,7 @@ $('#unlock-form').addEventListener('submit',event => {
 });
 $('#lock').addEventListener('click',() => safe(async () => {await api('/api/lock',{}); await loadState();}));
 $('#topic-form').addEventListener('submit',event => {event.preventDefault(); safe(async () => {
-  const result = await api('/api/topics',{title:$('#topic-title').value}); selected = result.topic_id;
+  const result = await api('/api/topics',{title:$('#topic-title').value,space_id:currentSpace}); selected = result.topic_id;
   $('#topic-form').reset(); await loadState();
 });});
 $('#new-record').addEventListener('click',() => openEditor());
@@ -297,9 +310,10 @@ $('#grant-read').addEventListener('change', () => {
   if (!$('#grant-read').checked) $('#grant-history').checked = false;
 });
 $('#grant-form').addEventListener('submit', event => {event.preventDefault(); safe(async () => {
-  const topic_ids = [...document.querySelectorAll('#grant-topics input:checked')].map(input => input.value);
-  if (!topic_ids.length) throw new Error('请至少选择一个主题。');
-  const paired = $('#connection-mode').value === 'paired';
+  const identityOnly = $('#connection-mode').value === 'identity';
+  const topic_ids = identityOnly ? [] : [...document.querySelectorAll('#grant-topics input:checked')].map(input => input.value);
+  if (!topic_ids.length && !identityOnly) throw new Error('请至少选择一个主题，或选择仅配对身份。');
+  const paired = $('#connection-mode').value !== 'temporary';
   const body = {label:$('#assistant-label').value, topic_ids, read:$('#grant-read').checked,
     read_history:$('#grant-history').checked, create:$('#grant-create').checked,
     revise:$('#grant-revise').checked, dispute:$('#grant-dispute').checked, minutes:Number($('#grant-minutes').value)};
@@ -313,9 +327,68 @@ $('#grant-form').addEventListener('submit', event => {event.preventDefault(); sa
 $('#ai-dialog').addEventListener('close', () => {$('#pairing-password').value = ''; $('#mcp-config').value = ''; $('#config-section').hidden = true;});
 
 function updateConnectionMode() {
-  const paired = $('#connection-mode').value === 'paired';
+  const paired = $('#connection-mode').value !== 'temporary';
+  const identityOnly = $('#connection-mode').value === 'identity';
+  $('#grant-topics').closest('fieldset').hidden = identityOnly;
+  for (const id of ['grant-read','grant-history','grant-create','grant-revise','grant-dispute']) $('#'+id).closest('.form-row').hidden = identityOnly;
   $('#pairing-password-label').hidden = !paired; $('#pairing-password').required = paired;
   $('#duration-label').textContent = paired ? '每次访问最长' : '授权有效期';
   if (!paired) $('#pairing-password').value = '';
 }
 $('#connection-mode').addEventListener('change', updateConnectionMode);
+
+function makeDialog(title) {
+  const d=element('dialog',undefined,'management-dialog'); const heading=element('div',undefined,'dialog-heading');
+  heading.append(element('h2',title),button('关闭',()=>d.close())); d.append(heading);
+  d.addEventListener('close',()=>d.remove()); document.body.append(d); return d;
+}
+function selectField(label, entries) {
+  const l=element('label',label), s=element('select');
+  for(const [value,text] of entries){const o=element('option',text);o.value=value;s.append(o);}
+  l.append(s);return [l,s];
+}
+$('#space-filter').addEventListener('change',()=>safe(async()=>{currentSpace=$('#space-filter').value;selected=null;await loadState();}));
+$('#manage-spaces').addEventListener('click',()=>safe(async()=>{
+  const d=makeDialog('空间与权限');
+  d.append(element('p','空间用于分类。每个 Agent 独立授权；未授权内容不可见。仅本人私密空间无法分享。','hint'));
+  for(const space of organization.spaces){
+    const form=element('form'), label=element('label','空间名称'), title=element('input');title.value=space.title;title.required=true;title.maxLength=100;label.append(title);
+    form.append(label,button(space.archived?'取消归档':'归档空间',async()=>{await api('/api/spaces',{space_id:space.space_id,title:title.value,archived:!space.archived});d.close();await loadState();}),
+      button('保存名称',async()=>{await api('/api/spaces',{space_id:space.space_id,title:title.value,archived:Boolean(space.archived)});d.close();await loadState();}),
+      button('配置空间权限',()=>{d.close();return openPermissions('space',space.space_id);}));
+    d.append(form,element('hr'));
+  }
+  const label=element('label','自定义空间名称'), title=element('input');title.maxLength=100;label.append(title);
+  const privateLabel=element('label',undefined,'choice'), privateInput=element('input');privateInput.type='checkbox';privateLabel.append(privateInput,element('span','仅本人私密（不可向 Agent 授权）'));
+  d.append(label,privateLabel,button('创建空间',async()=>{if(!title.value.trim())throw new Error('请填写空间名称');const r=await api('/api/spaces',{title:title.value,owner_only:privateInput.checked});currentSpace=r.space_id;d.close();await loadState();},'primary'),
+    button('配置当前主题权限',()=>{if(!selected)throw new Error('请先选择主题');d.close();return openPermissions('topic',selected);}));
+  d.showModal();
+}));
+async function openMove(kind,target) {
+  const d=makeDialog(kind==='topic'?'移动主题':'移动记忆');
+  const options=kind==='topic'?organization.spaces.filter(s=>!s.archived).map(s=>[s.space_id,s.title]):organization.topics.filter(t=>!organization.spaces.find(s=>s.space_id===t.space_id)?.archived).map(t=>[t.topic_id,organization.spaces.find(s=>s.space_id===t.space_id)?.title+' / '+t.title]);
+  const [label,destination]=selectField('移动到',options);
+  d.append(element('p','移动后，已配对 Agent 对此对象将变为不可见。请检查新位置后重新授权。','hint'),label,button('确认移动',async()=>{await api('/api/move',{kind,target,destination:destination.value});d.close();await loadState();},'primary'));d.showModal();
+}
+$('#move-topic').addEventListener('click',()=>safe(async()=>{if(!selected)throw new Error('请先选择主题');await openMove('topic',selected);}));
+async function openPermissions(kind,target) {
+  const {clients}=await api('/api/pairings');
+  const d=makeDialog(kind==='record'?'仅分享这一条记忆':'访问权限');
+  if(!clients.length){d.append(element('p','请先在“连接 AI”中为 Agent 创建独立配对身份。'));d.showModal();return;}
+  const [cl,client]=selectField('Agent 配对身份',clients.map(c=>[c.client_id,c.label]));
+  const [ml,mode]=selectField('访问方式',[['inherit','继承上级 / 原有授权'],['hidden','不可见（拒绝优先）'],['read','只读'],['write','读写']]);
+  const actual=element('div',undefined,'permission-result');
+  const refresh=async()=>{
+    const result=await api('/api/permissions?'+new URLSearchParams({client_id:client.value,kind,target}));mode.value=result.mode;
+    actual.replaceChildren(element('h3','实际权限与来源'));
+    const labels={read:'读取',read_history:'历史',create:'新增',revise:'修改',dispute:'异议'};
+    const render=(values)=>{for(const [power,value] of Object.entries(values))actual.append(element('p',labels[power]+'：'+(value[0]?'允许':'拒绝')+'；来源：'+value[1]));};
+    if(kind==='space'){for(const [tid,values] of Object.entries(result.effective)){actual.append(element('h3',state.topics.find(t=>t.topic_id===tid)?.title||'主题'));render(values);}if(!Object.keys(result.effective).length)actual.append(element('p','空间暂无主题；规则将用于以后新建的主题。'));}
+    else render(result.effective);
+  };
+  client.addEventListener('change',()=>safe(refresh));
+  const save=async(value)=>{await api('/api/permissions',{client_id:client.value,kind,target,mode:value});await refresh();notify('权限已更新，既有访问会话已结束。');};
+  d.append(cl,ml,element('p','显式不可见优先；下级读写不能突破上级只读。读写包含新增、修改与异议，不授予审批或历史。单条分享不会列出同级记忆或上级主题名称。撤权无法收回已经交付的副本。','hint'),
+    button('保存权限',()=>save(mode.value),'primary'),button('立即撤销访问',()=>save('hidden')),actual);
+  await refresh();d.showModal();
+}

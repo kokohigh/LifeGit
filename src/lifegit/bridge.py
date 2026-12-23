@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from .store import Store, StoreError
+from . import spaces
 import sys
 
 
@@ -54,10 +55,10 @@ class Bridge:
         self.challenges.clear()
 
     def create(self, *, label, topic_ids, read=True, history=None, read_history=None,
-               create=False, revise=False, dispute=False, minutes=60):
+               create=False, revise=False, dispute=False, minutes=60, _allow_empty=False):
         if not isinstance(label, str) or not label.strip() or len(label) > 100:
             raise ValueError("invalid assistant name")
-        if (not isinstance(topic_ids, list) or not topic_ids
+        if (not isinstance(topic_ids, list) or (not topic_ids and not _allow_empty)
                 or any(not isinstance(t, str) for t in topic_ids)):
             raise ValueError("select at least one topic")
         history = history_permission(history, read_history)
@@ -66,7 +67,9 @@ class Bridge:
             raise ValueError("permissions must be boolean; history requires read")
         if type(minutes) is not int or not 1 <= minutes <= 240:
             raise ValueError("grant lifetime must be 1–240 minutes")
-        allowed = {topic["topic_id"] for topic in self.server.store.topics()}
+        allowed = {topic["topic_id"] for topic in self.server.store.topics()
+                   if not spaces.locate(self.server.store, 'topic', topic['topic_id'])['owner_only']
+                   and not spaces.locate(self.server.store, 'topic', topic['topic_id'])['archived']}
         if not set(topic_ids) <= allowed:
             raise ValueError("unknown topic")
         token = secrets.token_urlsafe(32)
@@ -109,6 +112,16 @@ class Bridge:
     def call(self, token, tool, arguments):
         grant = self.authenticate(token)
         store = self.server.store
+        client = next((c for c in self.clients().values() if c['client_id'] == grant.get('client_id')), None) if grant.get('client_id') else None
+        identity = client or {**grant, 'client_id': 'temporary:'+grant['grant_id']}
+        def can(topic, power, record=None):
+            try:
+                return topic in grant['topic_ids'] and bool(grant.get(power)) and spaces.effective(store, identity, topic, power, record)[0]
+            except (ValueError, StoreError):
+                return False
+        def require(topic, power, record=None):
+            if not can(topic, power, record):
+                raise AccessDenied('该操作不在授权范围内。')
         if tool == "end_access":
             if arguments:
                 raise ValueError("unexpected arguments")
@@ -118,28 +131,75 @@ class Bridge:
             if arguments:
                 raise ValueError("unexpected arguments")
             return self.describe(grant)
-        if tool == "list_topics":
+        if tool in ('search_memories', 'summarize_memories', 'get_memory'):
+            allowed = {'record_id'} if tool == 'get_memory' else {'query','topic_id','limit'}
+            if set(arguments) - allowed:
+                raise ValueError('unexpected arguments')
+            query = arguments.get('query','')
+            limit = arguments.get('limit',50)
+            if not isinstance(query,str) or len(query)>1000 or type(limit) is not int or not 1<=limit<=100:
+                raise ValueError('invalid search')
+            records = []
+            for topic in store.topics():
+                tid = topic['topic_id']
+                if arguments.get('topic_id') and tid != arguments['topic_id']:
+                    continue
+                # Filter before matching, counting or summarizing. Never expose
+                # total database size or parent names for a single-record share.
+                for row in store.timeline(tid):
+                    if not can(tid,'read',row['record_id']):
+                        continue
+                    if tool == 'get_memory' and row['record_id'] != arguments.get('record_id'):
+                        continue
+                    if query.casefold() not in row['content'].casefold():
+                        continue
+                    records.append(public(row))
+            if tool == 'get_memory':
+                if not records:
+                    raise AccessDenied('该操作不在授权范围内。')
+                result = {'record':records[0]}
+            elif tool == 'summarize_memories':
+                result = {'records':records[:limit], 'count':len(records[:limit]),
+                          'summary':'\n'.join(row['valid_from']+': '+row['content'] for row in records[:limit])}
+            else:
+                result = {'records':records[:limit], 'count':len(records[:limit])}
+        elif tool == "list_topics":
             if arguments:
                 raise ValueError("list_topics takes no arguments")
             result = {"topics": [{"topic_id": t["topic_id"], "title": t["title"]}
-                for t in store.topics() if t["topic_id"] in grant["topic_ids"]]}
+                for t in store.topics() if can(t['topic_id'], 'read')]}
+            # Existing adapters can discover single-record shares through their
+            # original tool without exposing the real parent title or siblings.
+            shared = []
+            for topic in store.topics():
+                tid = topic['topic_id']
+                if tid not in grant['topic_ids'] or can(tid,'read'):
+                    continue
+                for row in store.timeline(tid):
+                    if can(tid,'read',row['record_id']):
+                        shared.append(public(row))
+            if shared:
+                result['shared_records'] = shared[:100]
         elif tool == "get_timeline":
-            self.check_topic(grant, arguments["topic_id"])
-            if not grant["read"]:
+            topic = arguments['topic_id']
+            visible = can(topic, 'read')
+            if not visible and not any(can(topic, 'read', r[0]) for r in store.db.execute('SELECT record_id FROM records WHERE topic_id=?', (topic,))):
                 raise AccessDenied("该操作不在授权范围内。")
             allowed = {"topic_id", "start", "end", "as_of"}
             if set(arguments) - allowed:
                 raise ValueError("unknown timeline arguments")
             cutoff = arguments.get("as_of")
-            if cutoff is not None and not grant["read_history"]:
+            if cutoff is not None and not can(topic, 'read_history'):
                 raise AccessDenied("历史快照需要历史读取权限。")
             rows = store.timeline(arguments["topic_id"], start=arguments.get("start"),
                 end=arguments.get("end"), as_of=datetime.fromisoformat(cutoff) if cutoff else None)
-            result = {"records": [public(row) for row in rows]}
+            result = {"records": [public(row) for row in rows if can(topic, 'read', row['record_id'])
+                                  and (cutoff is None or can(topic,'read_history',row['record_id']))]}
         elif tool == "get_history":
             if set(arguments) != {"record_id"} or not grant["read_history"]:
                 raise AccessDenied("该操作不在授权范围内。")
             self.check_topic(grant, store.record_topic(arguments["record_id"]))
+            require(store.record_topic(arguments['record_id']), 'read_history', arguments['record_id'])
             result = {"history": [public(row) for row in store.history(arguments["record_id"])]}
         elif tool == "get_proposal":
             if set(arguments) != {"revision_id"}:
@@ -148,6 +208,10 @@ class Bridge:
             if not row or row["author"] != grant["author"]:
                 raise AccessDenied("该操作不在授权范围内。")
             self.check_topic(grant, row["topic_id"])
+            require(row['topic_id'], 'read', row['record_id'])
+            head = store._head(row['record_id'])
+            if head and head['revision_id'] != row['revision_id'] and not can(row['topic_id'],'read_history',row['record_id']):
+                raise AccessDenied('历史版本需要历史读取权限。')
             result = {"proposal": public(row)}
         elif tool == "propose_change":
             # Identity is supplied by the credential, never by model arguments.
@@ -156,10 +220,10 @@ class Bridge:
                        "record_id", "parent_id", "needs_confirmation"}
             if set(arguments) - allowed:
                 raise ValueError("unsupported proposal fields")
-            self.check_topic(grant, arguments["topic_id"])
             record_id = arguments.get("record_id")
             parent_id = arguments.get("parent_id")
             required = "revise" if record_id else "create"
+            require(arguments['topic_id'], required, record_id)
             if not grant[required]:
                 raise AccessDenied("该操作不在授权范围内。")
             if record_id:
@@ -182,6 +246,7 @@ class Bridge:
             if set(arguments) != {"record_id", "revision_id", "reason"}:
                 raise ValueError("record_id, revision_id and reason required")
             self.check_topic(grant, store.record_topic(arguments["record_id"]))
+            require(store.record_topic(arguments['record_id']), 'dispute', arguments['record_id'])
             if not grant["dispute"]:
                 raise AccessDenied("该操作需要异议权限。")
             store.flag_untrusted(**arguments, actor=grant["author"])
@@ -194,6 +259,8 @@ class Bridge:
         return result
 
     def clients(self):
+        if not self.server.keychain.available:
+            return {}
         if self._clients is None:
             self._clients = self.server.keychain.clients(self.server.path)
         return self._clients
@@ -202,7 +269,7 @@ class Bridge:
              create=False, revise=False, dispute=False, minutes=60):
         # Reuse scope validation without issuing an active assistant lease.
         temporary = self.create(label=label, topic_ids=topic_ids, read=read, history=history,
-                                read_history=read_history, create=create, revise=revise, dispute=dispute, minutes=minutes)
+                                read_history=read_history, create=create, revise=revise, dispute=dispute, minutes=minutes, _allow_empty=True)
         self.revoke(temporary["grant_id"])
         with Store(self.server.path, passphrase):
             pass
@@ -225,6 +292,34 @@ class Bridge:
         return [{**{key: c[key] for key in ("client_id", "label", "topic_ids", "minutes")},
                  **permissions(c), "history": permissions(c)["read_history"]}
                 for c in self.clients().values()]
+
+    def policy_changed(self):
+        """Persist discovery ceilings, but keep old grants separate from new rules."""
+        clients = {}
+        store = self.server.store
+        for digest, original in self.clients().items():
+            client = dict(original)
+            client.setdefault('legacy_scope', dict(client_id=original['client_id'], topic_ids=original['topic_ids'], **permissions(original)))
+            topics, titles = [], {}
+            enabled = {power: False for power in PERMISSIONS}
+            for topic in store.topics():
+                tid = topic['topic_id']
+                records = [r[0] for r in store.db.execute('SELECT record_id FROM records WHERE topic_id=?', (tid,))]
+                topic_powers = {p: spaces.effective(store, client, tid, p)[0] for p in PERMISSIONS}
+                record_powers = {p: any(spaces.effective(store, client, tid, p, rid)[0] for rid in records) for p in PERMISSIONS}
+                if any(topic_powers.values()) or any(record_powers.values()):
+                    topics.append(tid)
+                    titles[tid] = topic['title'] if topic_powers['read'] else '单条记忆分享'
+                    for p in PERMISSIONS:
+                        enabled[p] |= topic_powers[p] or record_powers[p]
+            client.update(topic_ids=topics, titles=titles, **enabled, history=enabled['read_history'])
+            clients[digest] = client
+        if clients:
+            self.server.keychain.save_clients(self.server.path, clients)
+            self._clients = clients
+        # Challenges and leases are discarded so a stale requested ceiling cannot
+        # survive movement, policy changes or revocation.
+        self.clear()
 
     def unpair(self, client_id):
         clients = {key: c for key, c in self.clients().items() if c["client_id"] != client_id}

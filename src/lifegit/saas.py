@@ -16,9 +16,50 @@ from .accounts import Accounts, AuthenticationError, RateLimited
 from .bridge import Bridge
 from .server_secrets import ServerSecrets
 from .web import Handler, LocalServer
+from .store import Store, StoreError
+from cryptography.exceptions import InvalidTag
+
+
+class TenantSecrets:
+    available = True
+    name = '账号绑定的服务端托管密钥'
+
+    def __init__(self, parent, uid):
+        self.parent, self.uid = parent, uid
+
+    def clients(self, path):
+        return self.parent.keychain.clients(path)
+
+    def save_clients(self, path, clients):
+        self.parent.keychain.save_clients(path, clients)
+
+    def recall(self, path):
+        row = self.parent.accounts.db.execute('SELECT recovery_box FROM users WHERE id=?', (self.uid,)).fetchone()
+        if row and row['recovery_box']:
+            if not self.parent.accounts.recovery:
+                raise StoreError('恢复密钥未配置')
+            return self.parent.accounts.recovery.unwrap(self.uid, row['recovery_box'])
+        return self.parent.keychain.recall(path)
+
+    def remember(self, path, passphrase):
+        row = self.parent.accounts.db.execute('SELECT pw_box FROM users WHERE id=?', (self.uid,)).fetchone()
+        if row and row['pw_box']:
+            if not secrets.compare_digest(self.recall(path), passphrase):
+                raise StoreError('密钥不匹配')
+            return
+        self.parent.keychain.remember(path, passphrase)
 
 
 class AccountBridge(Bridge):
+    def pair(self, *, passphrase, **kwargs):
+        accounts = self.server.parent.accounts
+        row = accounts.db.execute('SELECT * FROM users WHERE id=?', (self.server.uid,)).fetchone()
+        if row['pw_box']:
+            accounts.throttle(('pair:'+self.server.uid, 10))
+            accounts.login(row['email'], passphrase)
+            passphrase = accounts.managed_key(self.server.uid, passphrase)
+        return super().pair(passphrase=passphrase, **kwargs)
+
     def config(self, environment):
         environment = {key: self.server.uid + "." + value for key, value in environment.items()
                        if key in {"LIFEGIT_TOKEN", "LIFEGIT_CLIENT_TOKEN"}}
@@ -33,11 +74,12 @@ class AccountBridge(Bridge):
 
 class Tenant(LocalServer):
     def __init__(self, parent, uid):
+        self.parent = parent
         self.uid = uid
         self.path = parent.accounts.vault(uid)
-        self.keychain = parent.keychain
+        self.keychain = TenantSecrets(parent, uid)
         self.origin, self.remote = parent.origin, parent.remote
-        self.allow_create = True
+        self.allow_create = True  # Legacy creation remains explicit; login never creates.
         self.minimum_passphrase_length = 12
         self.token = ""
         self.cookie_name = "unused_vault_cookie"
@@ -54,7 +96,7 @@ class Tenant(LocalServer):
 
 
 class AccountServer(HTTPServer):
-    def __init__(self, address, root, *, origin=None, keychain=None):
+    def __init__(self, address, root, *, origin=None, keychain=None, recovery_file=None):
         if origin:
             parsed = urlsplit(origin)
             if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
@@ -65,7 +107,7 @@ class AccountServer(HTTPServer):
         self.origin = origin.rstrip("/") if origin else f"http://127.0.0.1:{self.server_port}"
         self.remote = bool(origin)
         self.cookie_name = "__Host-lifegit_session" if origin else f"lifegit_session_{self.server_port}"
-        self.accounts = Accounts(root)
+        self.accounts = Accounts(root, recovery_file=recovery_file)
         if keychain is None:
             master = self.accounts.root / "master.key"
             if master.is_symlink():
@@ -76,6 +118,21 @@ class AccountServer(HTTPServer):
                     output.write(Fernet.generate_key())
             keychain = ServerSecrets(self.accounts.root / "credentials.enc", master)
         self.keychain = keychain
+
+    def unlock_account(self, uid, password, digest):
+        key = self.accounts.managed_key(uid, password)
+        if key is None:
+            return
+        tenant = self.tenant(uid)
+        opened = Store(tenant.path, key)
+        if tenant.store is None:
+            tenant.store = opened
+        else:
+            opened.close()
+        tenant.unlocked.add(digest)
+        tenant.owner_session = digest
+        import time
+        tenant.last_used = time.monotonic()
 
     def tenant(self, uid):
         if uid not in self.tenants:
@@ -120,7 +177,10 @@ class AccountHandler(Handler):
         if isinstance(self.server, Tenant):
             cookie = None  # Account session is the only browser credential.
             if isinstance(value, dict) and "locked" in value:
+                managed = self.server.parent.accounts.db.execute('SELECT pw_box FROM users WHERE id=?',
+                                                                 (self.server.uid,)).fetchone()['pw_box'] is not None
                 value = {**value, "path": "此账号的独立加密记忆库", "account_mode": True,
+                         "managed": managed,
                          "email": self.session["email"]}
         return super().respond(value, status, content_type, cookie)
 
@@ -148,8 +208,8 @@ class AccountHandler(Handler):
                 self.headers.replace_header("Authorization", "Bearer " + token)
                 self.server = tenant
                 return super().bridge_request(post)
-            if not post and route in {"/account", "/account.js", "/style.css"}:
-                name, mime = {"/account": ("account.html", "text/html"),
+            if not post and route in {"/account", "/register-access", "/account.js", "/style.css"}:
+                name, mime = {"/account": ("account.html", "text/html"), '/register-access': ('account.html', 'text/html'),
                               "/account.js": ("account.js", "text/javascript"),
                               "/style.css": ("style.css", "text/css")}[route]
                 return self.respond(files("lifegit").joinpath("static", name).read_bytes(), content_type=mime+"; charset=utf-8")
@@ -170,8 +230,21 @@ class AccountHandler(Handler):
                 data = data.replace("设置口令后创建一个空的加密库", "设置至少 12 字符的独立口令后创建一个空的加密库")
                 data += "\nconst logout=button('退出账号',async()=>{await api('/auth/logout',{});location.href='/account';});document.querySelector('.header-actions').append(logout);\n"
                 data += files("lifegit").joinpath("static", "sessions.js").read_text()
+                data += files('lifegit').joinpath('static', 'security.js').read_text()
+                data = data.replace("$('#pairing-password-label').hidden = !paired;", "$('#pairing-password-label').firstChild.textContent='账号密码（旧账号使用库口令）'; $('#pairing-password-label').hidden = !paired;")
                 return self.respond(data.encode(), content_type="text/javascript; charset=utf-8")
             if post and route == "/api/unlock":
+                row = parent.accounts.db.execute('SELECT pw_box FROM users WHERE id=?', (self.session['user_id'],)).fetchone()
+                if row['pw_box']:
+                    length = int(self.headers.get('Content-Length', '0'))
+                    if not 1 <= length <= 8192:
+                        raise ValueError('invalid body size')
+                    body = json.loads(self.rfile.read(length))
+                    parent.accounts.throttle(('unlock:'+self.session['user_id'], 10))
+                    user = parent.accounts.db.execute('SELECT email FROM users WHERE id=?', (self.session['user_id'],)).fetchone()
+                    parent.accounts.login(user['email'], body['passphrase'])
+                    parent.unlock_account(self.session['user_id'], body['passphrase'], self.session['digest'])
+                    return self.respond({'ok': True})
                 # Original handler validates passphrase before assigning owner_session.
                 previous = tenant.owner_session
                 self.server = tenant
@@ -185,6 +258,8 @@ class AccountHandler(Handler):
             return self.respond({"error": str(exc)}, 429)
         except AuthenticationError as exc:
             return self.respond({"error": str(exc)}, 400)
+        except (InvalidTag, StoreError):
+            return self.respond({'error': '密钥或数据库不可用，请联系管理员'}, 400)
         except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
             return self.respond({"error": "请求参数无效或操作不可用"}, 400)
         finally:
@@ -238,13 +313,30 @@ class AccountHandler(Handler):
             accounts.revoke(target["digest"])
             self.server.tenant(session["user_id"]).lock()
             return self.respond({"ok": True, "current": target["digest"] == session["digest"]})
+        if route == "/auth/change-password":
+            if not session["user_id"]:
+                return self.respond({"error": "请先登录"}, 401)
+            uid = session["user_id"]
+            accounts.throttle(("security:"+uid, 10))
+            accounts.change_password(uid, body["current_password"], body["password"])
+            self.server.tenant(uid).lock()
+            return self.respond({"ok": True}, cookie=self.cookie("", clear=True))
         if route not in {"/auth/register", "/auth/login"}:
             return self.respond({"error": "接口不存在"}, 404)
         email = accounts.email(body["email"])
         accounts.throttle(("ip:"+self.client_address[0], 30), ("email:"+email, 10))
-        uid = (accounts.register if route.endswith("register") else accounts.login)(email, body["password"])
+        if route.endswith('register'):
+            uid = accounts.register(email, body['password'], body.get('invite'))
+        else:
+            uid = accounts.login(email, body['password'])
+        # Verify data can open before rotating the login session.
+        key = accounts.managed_key(uid, body['password'])
+        if key:
+            with Store(accounts.vault(uid), key):
+                pass
         accounts.revoke(session["digest"])
         token = accounts.issue(uid)  # Rotate session and CSRF on identity changes.
+        self.server.unlock_account(uid, body['password'], accounts.session(token)['digest'])
         return self.respond({"ok": True}, cookie=self.cookie(token))
 
 

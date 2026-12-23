@@ -21,8 +21,6 @@ server {
     client_max_body_size 64k;
     client_body_timeout 10s;
     location = /register-access {
-        auth_basic "LifeGit registration invitation";
-        auth_basic_user_file @REGISTRATION_PASSWORD_FILE@;
         proxy_pass http://127.0.0.1:@APP_PORT@/account;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -30,13 +28,16 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
     location = /auth/register {
-        auth_basic "LifeGit registration invitation";
-        auth_basic_user_file @REGISTRATION_PASSWORD_FILE@;
         limit_req zone=lifegit_login burst=3 nodelay;
         limit_req_status 429;
         include @PROXY_SNIPPET@;
     }
     location = /auth/login {
+        limit_req zone=lifegit_login burst=3 nodelay;
+        limit_req_status 429;
+        include @PROXY_SNIPPET@;
+    }
+    location ~ ^/auth/(change-password)$ {
         limit_req zone=lifegit_login burst=3 nodelay;
         limit_req_status 429;
         include @PROXY_SNIPPET@;

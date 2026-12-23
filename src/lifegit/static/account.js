@@ -17,7 +17,10 @@ form.addEventListener('submit', async event => {
     if (!csrf) await bootstrap();
     const response = await fetch('/auth/' + event.submitter.value, {method:'POST',
       headers:{'Content-Type':'application/json','X-LifeGit-Token':csrf},
-      body:JSON.stringify({email:form.elements.email.value,password:form.elements.password.value})});
+      body:JSON.stringify({email:form.elements.email.value,password:form.elements.password.value,
+        invite:form.elements.invite.value})});
+    if (response.status === 429) throw new Error('请求过多，请稍候再试。');
+    if (!response.headers.get('Content-Type')?.includes('application/json')) throw new Error('服务暂时不可用，请稍后重试。');
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
     form.reset(); location.replace('/');

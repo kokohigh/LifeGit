@@ -17,6 +17,7 @@ from .store import Conflict, Store, StoreError
 from .bridge import AccessDenied, Bridge
 from .keychain import MacKeychain
 from .server_secrets import ServerSecrets
+from . import spaces
 
 
 class LocalServer(HTTPServer):
@@ -150,6 +151,42 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond({"ok": True})
             store = server.store
             query = parse_qs(parsed.query)
+            if not post and route == '/api/spaces':
+                return self.respond({'spaces': spaces.spaces(store),
+                    'topics': [{**t, 'space_id': spaces.locate(store,'topic',t['topic_id'])['space_id']} for t in store.topics()]})
+            if post and route == '/api/spaces':
+                sid = spaces.save_space(store, **body)
+                server.bridge.policy_changed()
+                return self.respond({'space_id': sid})
+            if post and route == '/api/move':
+                # Freeze access conservatively during reclassification. Owner
+                # can explicitly grant again after reviewing the destination.
+                with store._transaction():
+                    spaces.move(store, **body)
+                    for client in server.bridge.clients().values():
+                        spaces.set_rule(store, client_id=client['client_id'], kind=body['kind'], target=body['target'], mode='hidden')
+                server.bridge.policy_changed()
+                return self.respond({'ok': True})
+            if route == '/api/permissions':
+                if post:
+                    if body.get('client_id') not in {c['client_id'] for c in server.bridge.clients().values()}:
+                        raise ValueError('unknown client')
+                    spaces.set_rule(store, **body)
+                    server.bridge.policy_changed()
+                    return self.respond({'ok': True})
+                client = next((c for c in server.bridge.clients().values() if c['client_id'] == query['client_id'][0]), None)
+                if client is None:
+                    raise ValueError('unknown client')
+                kind, target = query['kind'][0], query['target'][0]
+                space = spaces.locate(store, kind, target)
+                tid = store.record_topic(target) if kind == 'record' else target
+                if kind == 'space':
+                    tids = [t['topic_id'] for t in store.topics() if spaces.locate(store,'topic',t['topic_id'])['space_id'] == target]
+                    actual = {t: {p: spaces.effective(store,client,t,p) for p in spaces.POWERS} for t in tids}
+                else:
+                    actual = {p: spaces.effective(store,client,tid,p,target if kind == 'record' else None) for p in spaces.POWERS}
+                rule = store.db.execute('SELECT mode FROM access_rules WHERE client_id=? AND kind=? AND target=?',(client['client_id'],kind,target)).fetchone()
+                return self.respond({'mode': rule[0] if rule else 'inherit', 'effective':actual, 'space': space})
             if not post and route == "/api/pairings":
                 return self.respond({"clients": server.bridge.paired_clients()})
             if post and route == "/api/pairings":
@@ -176,7 +213,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond({"history": store.history(query["id"][0]),
                     "trust_history": store.trust_history(query["id"][0])})
             if post and route == "/api/topics":
-                return self.respond({"topic_id": store.create_topic(body["title"], policy_id="local-owner")})
+                with store._transaction():
+                    topic_id = store.create_topic(body["title"], policy_id="local-owner")
+                    if body.get('space_id'):
+                        spaces.move(store,kind='topic',target=topic_id,destination=body['space_id'])
+                server.bridge.policy_changed()
+                return self.respond({"topic_id": topic_id})
             if post and route == "/api/proposals":
                 revision_id = store.save_owner(**body)
                 return self.respond({"revision_id": revision_id,

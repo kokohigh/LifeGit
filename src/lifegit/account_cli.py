@@ -1,12 +1,12 @@
-"""Remote owner CLI with explicit per-account session file and offline legacy import."""
+"""Remote owner CLI with explicit per-account session file and account administration."""
 
 import argparse
 import getpass
 import json
 import os
 from pathlib import Path
-import shutil
-import tempfile
+import base64
+import secrets
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
@@ -14,7 +14,7 @@ from sqlcipher3 import dbapi2 as sql
 
 from .accounts import Accounts
 from .mcp_server import NoRedirects
-from .store import Store, StoreError
+from .store import StoreError
 
 
 class OwnerClient:
@@ -45,7 +45,13 @@ class OwnerClient:
                     self.session["csrf"] = data["csrf"]
                 return data
         except HTTPError as exc:
-            raise ValueError(json.load(exc).get("error", "请求失败")) from None
+            if exc.code == 429:
+                raise ValueError('请求过多，请稍候重试') from None
+            try:
+                message = json.load(exc).get('error', '请求失败')
+            except (ValueError, AttributeError):
+                message = f'请求失败（HTTP {exc.code}）'
+            raise ValueError(message) from None
 
     def save(self):
         self.session["origin"] = self.origin
@@ -55,39 +61,6 @@ class OwnerClient:
             json.dump(self.session, output)
 
 
-def import_legacy(root, email, password, source, old_key, new_key):
-    """Copy then migrate/rekey the copy; exclusive publish never overwrites a vault."""
-    if not isinstance(new_key, str) or len(new_key) < 12 or new_key == old_key:
-        raise ValueError("请为迁移库设置至少 12 字符且不同于旧口令的新口令")
-    source = Path(source).expanduser().absolute()
-    if source.is_symlink() or not source.is_file():
-        raise ValueError("旧库必须是现有普通文件")
-    if any(Path(str(source)+suffix).exists() for suffix in ("-wal", "-journal")):
-        raise ValueError("旧库存在活动日志，请先停止写入并正常关闭")
-    accounts = Accounts(root)
-    temporary = None
-    try:
-        uid = accounts.login(email, password)
-        target = accounts.vault(uid)
-        if target.exists() or target.is_symlink():
-            raise ValueError("账号已有数据库，拒绝覆盖；请选择未创建数据库的账号")
-        fd, temporary = tempfile.mkstemp(prefix=".import-", dir=target.parent)
-        os.close(fd)
-        shutil.copyfile(source, temporary)
-        with Store(temporary, old_key) as store:
-            store.db.execute("PRAGMA rekey = '" + new_key.replace("'", "''") + "'")
-        with Store(temporary, new_key) as verified:
-            if verified.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise StoreError("迁移库完整性检查未通过")
-        os.link(temporary, target)  # Exclusive publication: no existing user data replaced.
-        return {"imported": True, "account_id": uid}
-    finally:
-        if temporary:
-            for suffix in ("", "-journal", "-wal", "-shm"):
-                Path(temporary+suffix).unlink(missing_ok=True)
-        accounts.close()
-
-
 def main():
     parser = argparse.ArgumentParser(description="LifeGit 账号 CLI（会话文件每个账号分别指定）")
     parser.add_argument("--url", default="http://127.0.0.1:8765")
@@ -95,39 +68,70 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("login", "register"):
         commands.add_parser(name).add_argument("email")
+    for name in ("change-password",):
+        commands.add_parser(name)
+    key_init = commands.add_parser('recovery-key-init', help='在数据目录外新建恢复密钥环；不会覆盖')
+    key_init.add_argument('--output', required=True)
+    for name in ('invite-create', 'invite-list', 'invite-revoke', 'recovery-rotate'):
+        admin = commands.add_parser(name, help='停止账号服务后执行的本机管理员命令')
+        admin.add_argument('--data-dir', required=True)
+        if name == 'invite-create':
+            admin.add_argument('--hours', type=float, default=24)
+        if name == 'invite-revoke':
+            admin.add_argument('--digest', required=True)
     for name in ("logout", "state", "unlock", "lock"):
         commands.add_parser(name)
     call = commands.add_parser("call", help="调用本人 /api/ 接口，默认 GET，--json-file 则 POST")
     call.add_argument("route")
     call.add_argument("--json-file")
-    migrate = commands.add_parser("import-legacy", help="停止两端服务后显式迁移旧库副本")
-    migrate.add_argument("--data-dir", required=True)
-    migrate.add_argument("--email", required=True)
-    migrate.add_argument("--source", required=True)
-    migrate.add_argument("--confirm-offline", action="store_true", required=True)
     args = parser.parse_args()
     try:
-        if args.command == "import-legacy":
-            password = getpass.getpass("目标账号密码: ")
-            old_key = getpass.getpass("旧库口令: ")
-            new_key = getpass.getpass("新的独立数据库口令: ")
-            if new_key != getpass.getpass("再次输入新口令: "):
-                raise ValueError("两次口令不一致")
-            result = import_legacy(args.data_dir, args.email, password, args.source, old_key, new_key)
+        if args.command == 'recovery-key-init':
+            target = Path(args.output).expanduser()
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w') as output:
+                json.dump({'active': 'v1', 'keys': {'v1': base64.b64encode(secrets.token_bytes(32)).decode()}}, output)
+                output.flush()
+                os.fsync(output.fileno())
+            result = {'created': str(target)}
+        elif args.command in {'invite-create', 'invite-list', 'invite-revoke', 'recovery-rotate'}:
+            accounts = Accounts(args.data_dir)
+            try:
+                if args.command == 'invite-create':
+                    result = {'invite': accounts.create_invite(hours=args.hours)}
+                elif args.command == 'invite-list':
+                    result = {'invites': [dict(row) for row in accounts.db.execute('SELECT * FROM invites')]}
+                elif args.command == 'invite-revoke':
+                    accounts.revoke_invite(args.digest)
+                    result = {'revoked': True}
+                else:
+                    result = {'rotated': accounts.rotate_recovery()}
+            finally:
+                accounts.close()
         else:
             if not args.session_file:
                 parser.error("请显式指定 --session-file，并为各账号使用不同文件")
             client = OwnerClient(args.url, args.session_file)
             if args.command in {"login", "register"}:
                 client.call("/auth/session")
-                result = client.call("/auth/"+args.command, {"email": args.email, "password": getpass.getpass("账号密码: ")})
+                body = {"email": args.email, "password": getpass.getpass("账号密码: ")}
+                if args.command == 'register':
+                    body.update(invite=getpass.getpass('一次性邀请码: '))
+                result = client.call("/auth/"+args.command, body)
                 client.call("/auth/session")
+            elif args.command == "change-password":
+                client.call("/auth/session")
+                body = {"password": getpass.getpass("新账号密码: ")}
+                if body["password"] != getpass.getpass("再次输入新密码: "):
+                    raise ValueError("两次密码不一致")
+                body["current_password"] = getpass.getpass("当前密码: ")
+                result = client.call("/auth/change-password", body)
             elif args.command == "logout":
                 result = client.call("/auth/logout", {})
                 client.path.unlink(missing_ok=True)
             elif args.command == "unlock":
                 state = client.call("/api/state")
-                key = getpass.getpass("独立数据库口令: ")
+                key = getpass.getpass("账号密码（旧库使用原独立口令）: ")
                 if not state["exists"] and key != getpass.getpass("再次输入口令: "):
                     raise ValueError("两次口令不一致")
                 result = client.call("/api/unlock", {"passphrase": key, "create": not state["exists"]})
