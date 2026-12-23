@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Local, versioned personal memory store"
 requires-python = ">=3.12"
 dependencies = [
+    "argon2-cffi>=25,<26",
     "cryptography>=51,<52",
     "keyring>=25,<26",
     "mcp>=1.30,<2",
@@ -18,6 +19,8 @@ dependencies = [
 lifegit = "lifegit.cli:main"
 lifegit-web = "lifegit.web:main"
 lifegit-mcp = "lifegit.mcp_server:main"
+lifegit-accounts = "lifegit.saas:main"
+lifegit-account = "lifegit.account_cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10"]

@@ -1,0 +1,266 @@
+"""Identity-gated multi-tenant HTTP service, using the existing vault API."""
+
+import argparse
+import json
+import os
+import secrets
+import sqlite3
+from http.cookies import SimpleCookie, CookieError
+from http.server import HTTPServer
+from importlib.resources import files
+from urllib.parse import urlsplit
+
+from cryptography.fernet import Fernet
+
+from .accounts import Accounts, AuthenticationError, RateLimited
+from .bridge import Bridge
+from .server_secrets import ServerSecrets
+from .web import Handler, LocalServer
+
+
+class AccountBridge(Bridge):
+    def config(self, environment):
+        environment = {key: self.server.uid + "." + value for key, value in environment.items()
+                       if key in {"LIFEGIT_TOKEN", "LIFEGIT_CLIENT_TOKEN"}}
+        return super().config(environment)
+
+    def pair_call(self, token, tool, arguments):
+        result = super().pair_call(token, tool, arguments)
+        if "access_token" in result:
+            result = {**result, "access_token": self.server.uid + "." + result["access_token"]}
+        return result
+
+
+class Tenant(LocalServer):
+    def __init__(self, parent, uid):
+        self.uid = uid
+        self.path = parent.accounts.vault(uid)
+        self.keychain = parent.keychain
+        self.origin, self.remote = parent.origin, parent.remote
+        self.allow_create = True
+        self.minimum_passphrase_length = 12
+        self.token = ""
+        self.cookie_name = "unused_vault_cookie"
+        self.store = None
+        self.owner_session = None
+        self.unlocked = set()
+        self.bridge = AccountBridge(self)
+        import time
+        self.last_used = time.monotonic()
+
+    def lock(self):
+        self.unlocked.clear()
+        super().lock()
+
+
+class AccountServer(HTTPServer):
+    def __init__(self, address, root, *, origin=None, keychain=None):
+        if origin:
+            parsed = urlsplit(origin)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                    or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+                raise ValueError("public origin must be HTTPS")
+        self.tenants = {}
+        super().__init__(address, AccountHandler)
+        self.origin = origin.rstrip("/") if origin else f"http://127.0.0.1:{self.server_port}"
+        self.remote = bool(origin)
+        self.cookie_name = "__Host-lifegit_session" if origin else f"lifegit_session_{self.server_port}"
+        self.accounts = Accounts(root)
+        if keychain is None:
+            master = self.accounts.root / "master.key"
+            if master.is_symlink():
+                raise ValueError("master key must not be a symlink")
+            if not master.exists():
+                fd = os.open(master, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "wb") as output:
+                    output.write(Fernet.generate_key())
+            keychain = ServerSecrets(self.accounts.root / "credentials.enc", master)
+        self.keychain = keychain
+
+    def tenant(self, uid):
+        if uid not in self.tenants:
+            self.tenants[uid] = Tenant(self, uid)
+        return self.tenants[uid]
+
+    def service_actions(self):
+        import time
+        now = time.time()
+        live = {row[0] for row in self.accounts.db.execute(
+            "SELECT digest FROM sessions WHERE user_id IS NOT NULL AND expires>? AND touched>?", (now, now-1800))}
+        for tenant in self.tenants.values():
+            tenant.unlocked.intersection_update(live)
+            if not tenant.unlocked:
+                tenant.owner_session = None
+            tenant.service_actions()
+
+    def server_close(self):
+        for tenant in self.tenants.values():
+            tenant.lock()
+        self.accounts.close()
+        super().server_close()
+
+
+class AccountHandler(Handler):
+    def cookie(self, token, *, clear=False):
+        return (f"{self.server.cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age="
+                + ("0" if clear else "43200") + ("; Secure" if self.server.remote else ""))
+
+    def current(self):
+        try:
+            jar = SimpleCookie(self.headers.get("Cookie", ""))
+            morsel = jar.get(self.server.cookie_name)
+            return self.server.accounts.session(morsel.value) if morsel else None
+        except CookieError:
+            return None
+
+    def is_owner(self):
+        return self.session["digest"] in self.server.unlocked
+
+    def respond(self, value, status=200, content_type="application/json; charset=utf-8", cookie=None):
+        if isinstance(self.server, Tenant):
+            cookie = None  # Account session is the only browser credential.
+            if isinstance(value, dict) and "locked" in value:
+                value = {**value, "path": "此账号的独立加密记忆库", "account_mode": True,
+                         "email": self.session["email"]}
+        return super().respond(value, status, content_type, cookie)
+
+    def dispatch(self, post=False):
+        parent = self.server
+        route = urlsplit(self.path).path
+        if self.headers.get("Host") != urlsplit(parent.origin).netloc:
+            return self.respond({"error": "访问地址无效"}, 403)
+        origin = self.headers.get("Origin")
+        if (origin is not None and origin != parent.origin) or (post and route != "/bridge" and origin != parent.origin):
+            return self.respond({"error": "不允许跨站访问"}, 403)
+        if not post and route == "/healthz":
+            return self.respond({"ok": True})
+        self.session = self.current()
+        try:
+            if route.startswith("/auth/"):
+                return self.auth(route, post)
+            if route == "/bridge":
+                # Token carries its immutable tenant namespace; no caller-selected DB path.
+                supplied = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                uid, separator, token = supplied.partition(".")
+                if not separator or not parent.accounts.db.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
+                    return self.respond({"error": "授权无效"}, 403)
+                tenant = parent.tenant(uid)
+                self.headers.replace_header("Authorization", "Bearer " + token)
+                self.server = tenant
+                return super().bridge_request(post)
+            if not post and route in {"/account", "/account.js", "/style.css"}:
+                name, mime = {"/account": ("account.html", "text/html"),
+                              "/account.js": ("account.js", "text/javascript"),
+                              "/style.css": ("style.css", "text/css")}[route]
+                return self.respond(files("lifegit").joinpath("static", name).read_bytes(), content_type=mime+"; charset=utf-8")
+            if not self.session or not self.session["user_id"]:
+                if not post and route == "/":
+                    return self.respond(files("lifegit").joinpath("static", "account.html").read_bytes(), content_type="text/html; charset=utf-8")
+                return self.respond({"error": "请先登录账号"}, 401)
+            tenant = parent.tenant(self.session["user_id"])
+            tenant.token = self.session["csrf"]
+            if post and not secrets.compare_digest(self.headers.get("X-LifeGit-Token", ""), tenant.token):
+                return self.respond({"error": "页面会话无效"}, 403)
+            if not post and route == "/app.js":
+                data = files("lifegit").joinpath("static", "app.js").read_text()
+                data = data.replace("if (response.status === 401) await loadState();", "if (response.status === 401) { location.href='/account'; throw new Error('请重新登录'); }")
+                data = data.replace("const result = await response.json(); if (result.locked)", "if(response.status===401){clearMemory();location.replace('/account');return;} const result = await response.json(); if (result.locked)")
+                data = data.replace("if (state.locked) {", "document.title='LifeGit · 我的记忆库'; $('#location-label').textContent=state.email; if (state.locked) {")
+                data = data.replace("创建测试记忆库", "创建独立记忆库")
+                data = data.replace("设置口令后创建一个空的加密库", "设置至少 12 字符的独立口令后创建一个空的加密库")
+                data += "\nconst logout=button('退出账号',async()=>{await api('/auth/logout',{});location.href='/account';});document.querySelector('.header-actions').append(logout);\n"
+                data += files("lifegit").joinpath("static", "sessions.js").read_text()
+                return self.respond(data.encode(), content_type="text/javascript; charset=utf-8")
+            if post and route == "/api/unlock":
+                # Original handler validates passphrase before assigning owner_session.
+                previous = tenant.owner_session
+                self.server = tenant
+                super().dispatch(post)
+                if tenant.owner_session and tenant.owner_session != previous:
+                    tenant.unlocked.add(self.session["digest"])
+                return
+            self.server = tenant
+            return super().dispatch(post)
+        except RateLimited as exc:
+            return self.respond({"error": str(exc)}, 429)
+        except AuthenticationError as exc:
+            return self.respond({"error": str(exc)}, 400)
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+            return self.respond({"error": "请求参数无效或操作不可用"}, 400)
+        finally:
+            self.server = parent
+
+    def auth(self, route, post):
+        accounts = self.server.accounts
+        session = self.session
+        if not post and route == "/auth/sessions":
+            if not session or not session["user_id"]:
+                return self.respond({"error": "请先登录"}, 401)
+            if not secrets.compare_digest(self.headers.get("X-LifeGit-Token", ""), session["csrf"]):
+                return self.respond({"error": "页面会话无效"}, 403)
+            import time
+            rows = accounts.db.execute("SELECT digest, expires FROM sessions WHERE user_id=? AND expires>? AND touched>?",
+                                       (session["user_id"], time.time(), time.time()-1800))
+            return self.respond({"sessions": [{"id": row["digest"], "expires": row["expires"],
+                                  "current": row["digest"] == session["digest"]} for row in rows]})
+        if not post and route == "/auth/session":
+            cookie = None
+            if not session:
+                accounts.throttle(("bootstrap:"+self.client_address[0], 120))
+                token = accounts.issue()
+                session = accounts.session(token)
+                cookie = self.cookie(token)
+            return self.respond({"email": session["email"], "csrf": session["csrf"]}, cookie=cookie)
+        if not post:
+            return self.respond({"error": "接口不存在"}, 404)
+        if not session or not secrets.compare_digest(self.headers.get("X-LifeGit-Token", ""), session["csrf"]):
+            return self.respond({"error": "请刷新页面后重试"}, 403)
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 1 <= length <= 8192:
+            raise ValueError("invalid body size")
+        body = json.loads(self.rfile.read(length))
+        if not isinstance(body, dict):
+            raise ValueError("invalid body")
+        if route == "/auth/logout":
+            accounts.revoke(session["digest"])
+            if session["user_id"]:
+                self.server.tenant(session["user_id"]).lock()
+            return self.respond({"ok": True}, cookie=self.cookie("", clear=True))
+        if route == "/auth/revoke":
+            if not session["user_id"]:
+                return self.respond({"error": "请先登录"}, 401)
+            if not isinstance(body["session_id"], str):
+                raise ValueError("invalid session id")
+            target = accounts.db.execute("SELECT digest FROM sessions WHERE digest=? AND user_id=?",
+                                         (body["session_id"], session["user_id"])).fetchone()
+            if not target:
+                return self.respond({"error": "会话不存在"}, 404)
+            accounts.revoke(target["digest"])
+            self.server.tenant(session["user_id"]).lock()
+            return self.respond({"ok": True, "current": target["digest"] == session["digest"]})
+        if route not in {"/auth/register", "/auth/login"}:
+            return self.respond({"error": "接口不存在"}, 404)
+        email = accounts.email(body["email"])
+        accounts.throttle(("ip:"+self.client_address[0], 30), ("email:"+email, 10))
+        uid = (accounts.register if route.endswith("register") else accounts.login)(email, body["password"])
+        accounts.revoke(session["digest"])
+        token = accounts.issue(uid)  # Rotate session and CSRF on identity changes.
+        return self.respond({"ok": True}, cookie=self.cookie(token))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="LifeGit 多用户账号服务")
+    parser.add_argument("--data-dir", required=True, help="独立账号目录；不会读取旧的默认数据库")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--origin", help="公开 HTTPS origin；通过本机反代提供 TLS")
+    args = parser.parse_args()
+    with AccountServer(("127.0.0.1", args.port), args.data_dir, origin=args.origin) as server:
+        print(f"LifeGit accounts: {server.origin}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

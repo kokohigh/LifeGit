@@ -203,8 +203,7 @@ class Bridge:
         # Reuse scope validation without issuing an active assistant lease.
         temporary = self.create(label=label, topic_ids=topic_ids, read=read, history=history,
                                 read_history=read_history, create=create, revise=revise, dispute=dispute, minutes=minutes)
-        bootstrap = temporary["config"]["mcpServers"]["lifegit"]["env"]["LIFEGIT_TOKEN"]
-        self.grants.pop(bootstrap)
+        self.revoke(temporary["grant_id"])
         with Store(self.server.path, passphrase):
             pass
         token = secrets.token_urlsafe(32)

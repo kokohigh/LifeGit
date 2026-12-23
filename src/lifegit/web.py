@@ -122,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
                 create = body.get("create") is True
                 if create and not server.allow_create:
                     raise StoreError("服务器数据库由管理员初始化，禁止网页创建。")
+                if create and len(body["passphrase"]) < getattr(server, "minimum_passphrase_length", 0):
+                    raise ValueError("数据库口令过短")
                 if create:
                     server.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 opened = Store(server.path, body["passphrase"], create=create)
