@@ -1,6 +1,6 @@
-# 多用户账号系统（本地实现）
+# 多用户账号系统
 
-2026-12-23。独立分支 `geng/feat-multi-user-account`，未部署；原单用户服务和已有库保持兼容。
+2026-12-23。独立分支 `geng/feat-multi-user-account` 的应用版本 `4aa46ec` 已部署 Kagoya；线上操作见 [发布记录](kagoya.md#多用户生产发布2026-12-23)。原单用户工具和已有库保持兼容，旧云端库没有自动迁移。
 
 ## 启动与使用
 
@@ -15,7 +15,7 @@ uv run lifegit-accounts --data-dir /tmp/lifegit-accounts-demo --port 8765
 
 多用户服务没有 `--db` 参数，不读取 `~/.lifegit/test.db`、已有单用户云端库或旧钥匙串项。注册只创建账号元数据；即使首个账号注册，也没有任何自动导入。原 `lifegit --db ...`、`lifegit-web --db ...` 是受信任机器所有者的单用户工具，保留用于旧数据和回退，不应作为多租户公共入口。
 
-若以后接入反代，可传 `--origin https://memory.example`；服务仍只监听 loopback，公开 origin 必须是 HTTPS。该模式使用 `__Host-`、`Secure` cookie。纯 HTTP 模式只用于本机测试，cookie 为端口隔离且没有 Secure。此次没有修改已有 systemd、nginx 或线上配置；现有部署文件继续运行原单用户服务，不能据此声称线上已支持多用户。
+接入反代时传 `--origin https://memory.example`；服务仍只监听 loopback，公开 origin 必须是 HTTPS。该模式使用 `__Host-`、`Secure` cookie。纯 HTTP 模式只用于本机测试，cookie 为端口隔离且没有 Secure。生产配置见 `deploy/lifegit-accounts.service` 与 `deploy/nginx-accounts.conf`；原单用户配置继续保留作参考和回退。
 
 ## 身份、解锁和隔离
 
@@ -68,4 +68,4 @@ uv run lifegit-account import-legacy --data-dir /tmp/lifegit-accounts-demo --ema
 
 最终验证：`uv run pytest -q` **62 passed in 8.35s**（原有 51 项 + 新增 11 项）；`git diff --check` 通过；`node --check src/lifegit/static/account.js` 与 `node --check src/lifegit/static/sessions.js` 通过；两个新增 CLI 的 `--help` 均可运行。额外验证了实际加密配对凭据在服务重启后的双账号隔离和重新授权。
 
-当前不含邮箱所有权验证、密码重置/修改、MFA、账号删除、邀请制、审计日志、配额、共享协作、跨设备数据库同步、生产 WSGI/ASGI 服务或外部密钥管理。注册错误会提示邮箱不可用，尚未隐藏注册枚举。开放注册和串行 Argon2 校验也需要生产层防滥用和资源限额。本次是可运行的本地 SaaS 账号基础实现，不代表已有线上系统完成迁移或经过独立安全审计。
+当前不含邮箱所有权验证、密码重置/修改、MFA、账号删除、应用内邀请制、审计日志、配额、共享协作、跨设备数据库同步、生产 WSGI/ASGI 服务或外部密钥管理。注册错误会提示邮箱不可用，尚未隐藏注册枚举。生产 Nginx 在注册入口及接口增加独立管理员口令门槛，并限制认证请求；服务仍是单进程，所有反代用户共享应用 IP 限额，不能视作大规模公开 SaaS 或已经通过独立安全审计。

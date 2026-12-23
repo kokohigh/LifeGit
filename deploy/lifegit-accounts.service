@@ -1,0 +1,28 @@
+[Unit]
+Description=LifeGit multi-user accounts service
+After=network.target
+
+[Service]
+Type=simple
+User=lifegit
+Group=lifegit
+WorkingDirectory=/opt/lifegit/current
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/lifegit/current/.venv/bin/python -m lifegit.saas --data-dir /var/lib/lifegit-accounts --port 8797 --origin https://lifegit.nextspark.online
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/lifegit-accounts
+InaccessiblePaths=/var/lib/lifegit /etc/lifegit/master.cred
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
