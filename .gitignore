@@ -7,3 +7,17 @@ __pycache__/
 *.sqlite*
 .env
 .DS_Store
+
+# Keep real operations material, credentials and rendered deployment files outside Git.
+/private-ops/
+/production-notes/
+/deploy/rendered/
+/deploy/settings.local.json
+*.bundle
+*.pem
+*.key
+*.p12
+*.pfx
+*registration*.json
+*site-login*.json
+*recovery*.local.json

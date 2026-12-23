@@ -1,0 +1,29 @@
+limit_req_zone $binary_remote_addr zone=lifegit_login:1m rate=6r/m;
+server {
+    listen 80;
+    server_name @SERVER_NAME@;
+    location /.well-known/acme-challenge/ {
+        root @ACME_ROOT@;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+server {
+    listen 443 ssl;
+    server_name @SERVER_NAME@;
+    ssl_certificate @TLS_CERTIFICATE@;
+    ssl_certificate_key @TLS_KEY@;
+    include @TLS_OPTIONS@;
+    ssl_dhparam @TLS_DHPARAM@;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    client_max_body_size 64k;
+    location = /api/unlock {
+        limit_req zone=lifegit_login burst=3 nodelay;
+        limit_req_status 429;
+        include @PROXY_SNIPPET@;
+    }
+    location / {
+        include @PROXY_SNIPPET@;
+    }
+}

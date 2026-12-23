@@ -1,6 +1,6 @@
 # 多用户账号系统
 
-2026-12-23。独立分支 `geng/feat-multi-user-account` 的应用版本 `4aa46ec` 已部署 Kagoya；线上操作见 [发布记录](kagoya.md#多用户生产发布2026-12-23)。原单用户工具和已有库保持兼容，旧云端库没有自动迁移。
+本公开旧功能分支提供隔离账号及 schema v2 数据库；以下仅描述本分支的行为，不作为当前 v3 服务的部署或恢复操作。
 
 ## 启动与使用
 
@@ -15,7 +15,7 @@ uv run lifegit-accounts --data-dir /tmp/lifegit-accounts-demo --port 8765
 
 多用户服务没有 `--db` 参数，不读取 `~/.lifegit/test.db`、已有单用户云端库或旧钥匙串项。注册只创建账号元数据；即使首个账号注册，也没有任何自动导入。原 `lifegit --db ...`、`lifegit-web --db ...` 是受信任机器所有者的单用户工具，保留用于旧数据和回退，不应作为多租户公共入口。
 
-接入反代时传 `--origin https://memory.example`；服务仍只监听 loopback，公开 origin 必须是 HTTPS。该模式使用 `__Host-`、`Secure` cookie。纯 HTTP 模式只用于本机测试，cookie 为端口隔离且没有 Secure。生产配置见 `deploy/lifegit-accounts.service` 与 `deploy/nginx-accounts.conf`；原单用户配置继续保留作参考和回退。
+接入反代时传 `--origin https://memory.example`；服务仍只监听 loopback，公开 origin 必须是 HTTPS。该模式使用 `__Host-`、`Secure` cookie。纯 HTTP 模式只用于本机测试，cookie 为端口隔离且没有 Secure。生产配置见 `deploy/lifegit-accounts.service.template` 与 `deploy/nginx-accounts.conf.template`；原单用户配置继续保留作参考和回退。
 
 ## 身份、解锁和隔离
 
@@ -45,20 +45,11 @@ uv run lifegit-account --session-file /tmp/alice-session.json logout
 
 `topic.json` 示例：`{"title":"临时测试"}`。其他设备已有账号用 `login email`。`call /api/...` 默认 GET，传 `--json-file` 则 POST。文件包含有效 cookie 和 CSRF token，权限 0600，等同登录凭据，禁止共享；退出后令牌在服务器撤销。CLI 不跟随 HTTP 重定向，不把私有请求发给环境代理，并校验会话文件的服务器 origin。`lifegit --db` 是本机所有者工具，可直接操作自己掌握路径和口令的库，不能提供给不受信任 SaaS 租户作为服务器 shell。
 
-## 旧库显式迁移与回退
+## 版本与恢复边界
 
-1. 正常停止旧库所有写入进程和新账号服务，先离线备份旧库及原配对凭据。不要对真实库直接试运行；先用副本演练。目标账号应已注册，但尚未在网页创建数据库。
-2. 执行下面的离线命令。工具要求目标账号密码、旧数据库口令、新的独立数据库口令和二次确认；新口令至少 12 字符且必须不同于旧口令。`--confirm-offline` 是操作者对旧库已停写的明确确认，新账号目录另外有强制进程锁。
+本公开旧功能分支使用 schema v2，仍为独立账号密码与数据库口令模式，不提供当前安全发布版的邀请制或 v3 空间权限。旧库导入属于过时流程，本指南不再提供相应操作命令；不要将旧入口用于当前生产。
 
-```sh
-uv run lifegit-account import-legacy --data-dir /tmp/lifegit-accounts-demo --email alice@example.com --source /path/to/offline-legacy-copy.db --confirm-offline
-```
-
-3. 工具拒绝符号链接、活动 journal/WAL 和已存在的目标库；先复制到目标账号的私有临时文件，在副本中运行兼容 schema 迁移及 SQLCipher rekey，再用新口令重新打开并做完整性检查。成功后以不可覆盖的硬链接原子发布，最终移除临时文件；不会删除或修改源文件。原配对信息不导入，目标账号须重新授权 AI。
-4. 重新启动账号服务，以目标账号登录并用新口令核对内容和历史。旧库另行保留为回退材料。
-5. 如需回退，停止账号服务，使用旧版本命令和原路径、原口令重新打开保留的旧库。新账号目录保留供调查或重试，不自动反向覆盖旧库。迁移后的新写入不会自动同步到旧库；切回前应明确处理这些增量。不要删除旧库、备份或主密钥来实现回退。
-
-迁移中的失败不会发布目标文件；可能在异常断电后留下隐藏的 `.import-*` 加密临时文件，核实没有迁移进程后可手动清理。必须备份整个账号目录并单独妥善保护 master.key；仅备份 vault.db 足以在掌握独立口令时通过旧 CLI 读库，但不足以恢复账号登录和长期配对。
+需要恢复时先停止服务并保留完整数据、账号元数据、配对文件和全部密钥，使用匹配该数据库版本的修复程序向前恢复。禁止将本分支连接到 v3 库，也不得用旧快照覆盖新增数据。恢复备份必须另经本人明确决定并在隔离环境验证，见 [通用指南](kagoya.md#schema-v3-兼容边界)。
 
 ## 验证与限制
 

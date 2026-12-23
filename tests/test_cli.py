@@ -15,7 +15,7 @@ def test_owner_cli_flow(tmp_path, monkeypatch, capsys):
         return json.loads(capsys.readouterr().out)
 
     assert run("init")["initialized"]
-    topic = run("topic", "虚构恢复期", "--policy", "local-owner")["topic_id"]
+    topic = run("topic", "虚构旅行计划", "--policy", "local-owner")["topic_id"]
     payload = tmp_path / "proposal.json"
     payload.write_text(json.dumps(dict(topic_id=topic, kind="observation", content="虚构观察",
         valid_from="2026-04-07", author="owner", request_id="cli-one",

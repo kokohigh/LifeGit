@@ -4,11 +4,11 @@ After=network.target
 
 [Service]
 Type=simple
-User=lifegit
-Group=lifegit
-WorkingDirectory=/opt/lifegit/current
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@APP_ROOT@
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/lifegit/current/.venv/bin/python -m lifegit.saas --data-dir /var/lib/lifegit-accounts --port 8797 --origin https://lifegit.nextspark.online
+ExecStart=@APP_ROOT@/.venv/bin/python -m lifegit.saas --data-dir @ACCOUNTS_DATA_DIR@ --port @APP_PORT@ --origin @PUBLIC_ORIGIN@
 Restart=on-failure
 RestartSec=3
 UMask=0077
@@ -17,8 +17,8 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
-ReadWritePaths=/var/lib/lifegit-accounts
-InaccessiblePaths=/var/lib/lifegit /etc/lifegit/master.cred
+ReadWritePaths=@ACCOUNTS_DATA_DIR@
+InaccessiblePaths=@LEGACY_DATA_DIR@ @MASTER_CREDENTIAL_FILE@
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=512M

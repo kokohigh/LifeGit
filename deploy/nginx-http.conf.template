@@ -1,9 +1,9 @@
 # ACME-only bootstrap. No passwords or application pages are served over HTTP.
 server {
     listen 80;
-    server_name lifegit.nextspark.online;
+    server_name @SERVER_NAME@;
     location /.well-known/acme-challenge/ {
-        root /var/lib/lifegit-acme;
+        root @ACME_ROOT@;
     }
     location / {
         return 503;

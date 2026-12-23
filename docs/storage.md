@@ -13,12 +13,12 @@ uv run lifegit --db "$HOME/.lifegit/private.db" init
 
 命令交互式读取口令，初始化时输入两次。普通库和私密库应分别使用独立口令；口令不写入配置或命令行参数。数据库文件以 `0600` 权限创建，父目录由用户管理。每次命令完成后关闭数据库连接。
 
-创建操作不会覆盖已有文件。打开操作不会隐式创建数据库。当前使用 schema v2；首次解锁 v1 数据库时在事务内升级，新增不可变信任事件。原有待审批内容按顺序直接生效，父版本过期的冲突修订记为驳回并保留历史。未知版本拒绝打开。
+创建操作不会覆盖已有文件。打开操作不会隐式创建数据库。本公开旧版本使用 schema v2，不支持 v3 空间权限；不可将 v3 库交给本分支，恢复边界见 [部署指南](kagoya.md#schema-v3-兼容边界)。首次解锁 v1 数据库时在事务内升级，新增不可变信任事件。原有待审批内容按顺序直接生效，父版本过期的冲突修订记为驳回并保留历史。未知版本拒绝打开。
 
 ## 创建主题与记录
 
 ```sh
-uv run lifegit --db "$HOME/.lifegit/general.db" topic "虚构恢复期" --policy local-owner
+uv run lifegit --db "$HOME/.lifegit/general.db" topic "虚构旅行计划" --policy local-owner
 ```
 
 将返回的 `topic_id` 填入 `examples/observation.json` 的副本，然后提交：

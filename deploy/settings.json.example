@@ -1,0 +1,21 @@
+{
+  "SERVER_NAME": "memory.example.invalid",
+  "PUBLIC_ORIGIN": "https://memory.example.invalid",
+  "TLS_CERTIFICATE": "/srv/memory-demo/tls/fullchain.pem",
+  "TLS_KEY": "/srv/memory-demo/tls/privkey.pem",
+  "TLS_OPTIONS": "/srv/memory-demo/tls/options.conf",
+  "TLS_DHPARAM": "/srv/memory-demo/tls/dhparams.pem",
+  "PROXY_SNIPPET": "/srv/memory-demo/nginx/proxy.conf",
+  "REGISTRATION_PASSWORD_FILE": "/srv/memory-demo/registration.htpasswd",
+  "RECOVERY_KEY_FILE": "/srv/memory-demo/keys/recovery.json",
+  "MASTER_CREDENTIAL_FILE": "/srv/memory-demo/keys/legacy.cred",
+  "ACCOUNTS_DATA_DIR": "/srv/memory-demo/accounts",
+  "ACME_ROOT": "/srv/memory-demo/acme",
+  "PAIRING_FILE": "/srv/memory-demo/legacy/pairings.enc",
+  "DATABASE_FILE": "/srv/memory-demo/legacy/memory.db",
+  "LEGACY_DATA_DIR": "/srv/memory-demo/legacy",
+  "APP_ROOT": "/srv/memory-demo/current",
+  "APP_PORT": "18797",
+  "SERVICE_USER": "memory-demo",
+  "SERVICE_GROUP": "memory-demo"
+}

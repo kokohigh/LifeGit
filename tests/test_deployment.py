@@ -43,7 +43,7 @@ def test_https_proxy_origin_secure_cookie_and_disabled_registration(tmp_path):
     master = tmp_path/'master'
     master.write_bytes(Fernet.generate_key())
     backend = ServerSecrets(tmp_path/'credentials.enc',master)
-    server = LocalServer(('127.0.0.1',0),path,keychain=backend,origin='https://lifegit.nextspark.online')
+    server = LocalServer(('127.0.0.1',0),path,keychain=backend,origin='https://memory.example.invalid')
     def run():
         try:
             server.serve_forever(poll_interval=0.01)
@@ -51,7 +51,7 @@ def test_https_proxy_origin_secure_cookie_and_disabled_registration(tmp_path):
             server.server_close()
     thread = threading.Thread(target=run)
     thread.start()
-    headers={'Host':'lifegit.nextspark.online'}
+    headers={'Host':'memory.example.invalid'}
     try:
         assert request(server,'/healthz',headers=headers,token=False)[0] == 200
         assert request(server,'/healthz',token=False)[0] == 403
@@ -79,10 +79,10 @@ def test_https_proxy_origin_secure_cookie_and_disabled_registration(tmp_path):
 
 
 def test_remote_adapter_uses_https_and_cannot_autostart(tmp_path):
-    client = BridgeClient('https://lifegit.nextspark.online','synthetic',paired=True,
+    client = BridgeClient('https://memory.example.invalid','synthetic',paired=True,
                           db_path=str(tmp_path/'db'),auto_start=True)
     assert not client.auto_start
-    assert client.url == 'https://lifegit.nextspark.online/bridge'
-    for url in ['http://lifegit.nextspark.online','https://user:pass@example.com','https://example.com/path']:
+    assert client.url == 'https://memory.example.invalid/bridge'
+    for url in ['http://memory.example.invalid','https://user:pass@example.com','https://example.com/path']:
         with pytest.raises(ValueError):
             BridgeClient(url,'synthetic')

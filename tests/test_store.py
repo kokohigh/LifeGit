@@ -19,14 +19,14 @@ def at(day):
 @pytest.fixture
 def vault(tmp_path):
     with Store(tmp_path / "memory.db", KEY, create=True, clock=lambda: at(8)) as store:
-        store.create_topic("虚构恢复期", policy_id="private", topic_id="T1")
+        store.create_topic("虚构旅行计划", policy_id="private", topic_id="T1")
         yield store
 
 
 def propose(store, request="one", **changes):
-    fields = dict(topic_id="T1", kind="observation", content="走路时轻微疼痛",
+    fields = dict(topic_id="T1", kind="observation", content="查询交通路线",
                   valid_from="2026-04-07", author="assistant-A", request_id=request,
-                  source_type="self_report", source_quote="昨天走路时有点疼。")
+                  source_type="self_report", source_quote="昨天查了交通路线。")
     fields.update(changes)
     return store.propose(**fields)
 

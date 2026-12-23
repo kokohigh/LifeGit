@@ -82,8 +82,8 @@ def test_web_complete_owner_flow(web):
     assert request(web, '/')[0] == 200
     assert request(web, '/app.js')[0] == 200
     unlock(web)
-    topic = request(web, '/api/topics', {'title':'虚构恢复期'})[1]['topic_id']
-    proposal = dict(topic_id=topic,kind='observation',content='虚构疼痛',valid_from='2026-04-07',
+    topic = request(web, '/api/topics', {'title':'虚构旅行计划'})[1]['topic_id']
+    proposal = dict(topic_id=topic,kind='observation',content='虚构路线查询',valid_from='2026-04-07',
                     author='owner',request_id='web-one',source_type='self_report',source_quote='虚构原文')
     revision = request(web, '/api/proposals', proposal)[1]['revision_id']
     data = request(web, '/api/topic?id='+topic)[1]
