@@ -4,12 +4,12 @@ After=network.target
 
 [Service]
 Type=simple
-User=lifegit
-Group=lifegit
-WorkingDirectory=/opt/lifegit/current
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@APP_ROOT@
 Environment=PYTHONUNBUFFERED=1
-LoadCredentialEncrypted=lifegit-master:/etc/lifegit/master.cred
-ExecStart=/opt/lifegit/current/.venv/bin/python -m lifegit.web --db /var/lib/lifegit/memory.db --port 8797 --origin https://lifegit.nextspark.online --secrets-file /var/lib/lifegit/credentials.enc --master-key-file %d/lifegit-master
+LoadCredentialEncrypted=lifegit-master:@MASTER_CREDENTIAL_FILE@
+ExecStart=@APP_ROOT@/.venv/bin/python -m lifegit.web --db @DATABASE_FILE@ --port @APP_PORT@ --origin @PUBLIC_ORIGIN@ --secrets-file @PAIRING_FILE@ --master-key-file %d/lifegit-master
 Restart=on-failure
 RestartSec=3
 UMask=0077
@@ -18,7 +18,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
-ReadWritePaths=/var/lib/lifegit
+ReadWritePaths=@LEGACY_DATA_DIR@
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=512M

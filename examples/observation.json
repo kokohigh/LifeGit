@@ -1,12 +1,12 @@
 {
   "topic_id": "替换为创建主题时返回的编号",
   "kind": "observation",
-  "content": "走路时轻微疼痛（虚构示例）",
+  "content": "查询交通路线（虚构示例）",
   "valid_from": "2026-04-07",
   "precision": "day",
   "author": "local-owner",
   "request_id": "fictional-observation-001",
   "source_type": "self_report",
-  "source_quote": "昨天走路时有点疼。",
+  "source_quote": "昨天查了交通路线。",
   "source_ref": "虚构示例：4 月 8 日录入"
 }
