@@ -96,7 +96,8 @@ class Bridge:
         store = self.server.store
         clients = list(self.clients().values())
         paired = [client['label'] for client in clients
-                  if spaces.effective(store, client, topic_id, 'read', record_id)[0]]
+                  if (not client.get('remote_digest') or client.get('remote_expires_at',0)>time.time())
+                  and spaces.effective(store, client, topic_id, 'read', record_id)[0]]
         self.active()  # Expire leases before describing current visibility.
         sessions = []
         for grant in self.grants.values():
@@ -104,6 +105,8 @@ class Bridge:
                 continue
             client = next((c for c in clients if c['client_id'] == grant.get('client_id')), None)
             if grant.get('client_id') and client is None:
+                continue
+            if grant.get('remote') and client.get('remote_expires_at',0)<=time.time():
                 continue
             identity = client or {**grant, 'client_id': 'temporary:' + grant['grant_id']}
             if spaces.effective(store, identity, topic_id, 'read', record_id)[0]:
@@ -424,7 +427,7 @@ class Bridge:
         if self.server.remote:
             # Public source install runs on the user's device, never a server-only path.
             command = "uvx"
-            args = ["--from", "git+https://github.com/kokohigh/LifeGit.git@main", "lifegit-mcp"]
+            args = ["--from", "git+https://github.com/kokohigh/LifeGit.git@df26e0087aa7bbc98c468812e2d35cc27258d715", "lifegit-mcp"]
         else:
             command = str(Path(sys.executable).absolute())
             args = ["-m", "lifegit.mcp_server"]

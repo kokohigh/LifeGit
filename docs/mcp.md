@@ -1,5 +1,7 @@
 # 用 AI 整理并提交记忆
 
+账号服务新增远程 Streamable HTTP 连接，适用于 URL + API Key 客户端；接入步骤、Muse 官方出处及实测边界见 [远程 MCP](remote-mcp.md)。下面说明保留的 stdio 方式。
+
 空间/主题/单条权限、单条分享的 `search_memories` / `get_memory` / `summarize_memories` 工具及客户端版本限制见 [空间与权限 V1](spaces.md)。所有新旧适配器调用均由服务端核验实际权限；旧适配器不会绕过新规则。
 
 LifeGit 提供本地 stdio MCP，支持**一次配对，以后在 Agent 客户端确认访问**。AI 可以读取授权记录并直接保存所有来源的记忆。只有用户提出异议后，相关记忆才需本人审批恢复可信。

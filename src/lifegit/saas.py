@@ -17,6 +17,7 @@ from .bridge import Bridge
 from .server_secrets import ServerSecrets
 from .web import Handler, LocalServer
 from .store import Store, StoreError
+from . import remote_mcp
 from cryptography.exceptions import InvalidTag
 
 
@@ -32,6 +33,10 @@ class TenantSecrets:
 
     def save_clients(self, path, clients):
         self.parent.keychain.save_clients(path, clients)
+
+    def forget(self, path):
+        # Remove client metadata/legacy托管项, never account-bound recovery envelopes.
+        self.parent.keychain.forget(path)
 
     def recall(self, path):
         row = self.parent.accounts.db.execute('SELECT recovery_box FROM users WHERE id=?', (self.uid,)).fetchone()
@@ -187,6 +192,10 @@ class AccountHandler(Handler):
     def dispatch(self, post=False):
         parent = self.server
         route = urlsplit(self.path).path
+        if route == '/mcp':
+            try:return remote_mcp.handle(self)
+            except (BrokenPipeError,ConnectionResetError):return
+            except Exception:return remote_mcp.wire(self,{'error':'远程服务暂时不可用'},503)
         if self.headers.get("Host") != urlsplit(parent.origin).netloc:
             return self.respond({"error": "访问地址无效"}, 403)
         origin = self.headers.get("Origin")
@@ -218,6 +227,20 @@ class AccountHandler(Handler):
                     return self.respond(files("lifegit").joinpath("static", "account.html").read_bytes(), content_type="text/html; charset=utf-8")
                 return self.respond({"error": "请先登录账号"}, 401)
             tenant = parent.tenant(self.session["user_id"])
+            if route == '/api/remote-keys' or route == '/api/remote-enable':
+                parent.service_actions()
+                if not self.is_owner_for(tenant) or not secrets.compare_digest(self.headers.get('X-LifeGit-Token',''),self.session['csrf']):
+                    return self.respond({'error':'请先解锁记忆库'},401)
+                import time
+                tenant.last_used=time.monotonic()
+                if not post:return self.respond({'keys':remote_mcp.describe(tenant),'url':parent.origin+'/mcp'})
+                length=int(self.headers.get('Content-Length','0'))
+                if not 1<=length<=8192:raise ValueError('invalid request size')
+                body=json.loads(self.rfile.read(length))
+                if route == '/api/remote-enable':
+                    remote_mcp.enable(tenant,body['client_id'])
+                    return self.respond({'ok':True})
+                return self.respond(remote_mcp.issue(tenant,body))
             tenant.token = self.session["csrf"]
             if post and not secrets.compare_digest(self.headers.get("X-LifeGit-Token", ""), tenant.token):
                 return self.respond({"error": "页面会话无效"}, 403)
@@ -264,6 +287,18 @@ class AccountHandler(Handler):
             return self.respond({"error": "请求参数无效或操作不可用"}, 400)
         finally:
             self.server = parent
+
+    def is_owner_for(self,tenant):
+        return tenant.store is not None and tenant.owner_session is not None and self.session['digest'] in tenant.unlocked
+
+    def do_DELETE(self):
+        if urlsplit(self.path).path=='/mcp':return self.dispatch()
+        return self.respond({'error':'不支持的方法'},405)
+
+    do_OPTIONS = do_DELETE
+    do_PUT = do_DELETE
+    do_PATCH = do_DELETE
+    do_HEAD = do_DELETE
 
     def auth(self, route, post):
         accounts = self.server.accounts

@@ -13,6 +13,18 @@
   background:var(--bg);
   font-synthesis:none;
 }
+#remote-output, #remote-list-section {
+  border-top: 1px solid var(--line);
+  margin-top: 28px;
+  padding-top: 24px;
+}
+#remote-output label { margin: 16px 0; }
+#remote-key { font-family: ui-monospace, monospace; }
+.remote-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+#remote-keys button { margin: 6px 8px 0 0; }
+#notice { display: flex; align-items: center; gap: 16px; }
+#notice button { background: transparent; color: inherit; border-color: currentColor; font-size: 12px; white-space: nowrap; }
+dialog #notice { position: static; transform: none; width: auto; max-width: none; margin-top: 16px; }
 .account-modes {
   display:flex;
   border-bottom:1px solid var(--line);

@@ -20,3 +20,8 @@ python3 scripts/render_deploy.py --config /secure/settings.json --output /secure
 - lifegit-proxy.conf.template：公共反代片段，其安装位置由 PROXY_SNIPPET 参数指定。
 
 先用本环境的 systemd-analyze verify 和 nginx -t 检查渲染结果，再经维护流程安装；模板测试不代表已验证真实证书、权限或网络。配置变更不得影响其他站点。备份与版本恢复见 [通用运维指南](../docs/kagoya.md)。
+## 远程 MCP 更新说明
+
+账号服务的新版 `/mcp` 使用 Streamable HTTP JSON 响应及独立 API Key。`nginx-accounts.conf.template` 新增该路径的认证头转发、限流、禁缓存和关闭访问日志；没有为单用户服务增加远程密钥入口。协议、失效行为及 Muse 兼容边界见 [远程 MCP](../docs/remote-mcp.md)。
+
+现网升级须先核实实际服务与代理配置并受限备份，不得用本通用模板覆盖现网。仅在批准部署后合并所需配置，执行 nginx 原生校验再 reload；保留已有证书、凭据、其他站点与数据目录。应用继续监听回环，外部仅通过 HTTPS；不要记录 Authorization、X-API-Key、请求体或含密钥的网址。密钥不作为 URL 参数或日志字段使用。

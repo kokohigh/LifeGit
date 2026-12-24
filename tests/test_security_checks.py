@@ -37,6 +37,16 @@ def test_sensitive_check_positive_negative_and_redaction():
         assert token not in reason
 
 
+def test_official_protocol_sources_do_not_allow_private_deployment_hosts():
+    guard=module('check_sensitive')
+    for url in ['https://modelcontextprotocol.io/specification/2025-11-25/basic/transports',
+                'https://platform.muse.ai/docs','https://www.meta.com/en-gb/help/',
+                'https://meta-models.github.io/muse-code-sdk/next/']:
+        assert guard.inspect_text('docs/remote-mcp.md',url.encode())==[]
+    host='https'+ '://private-release.corp.tld'
+    assert guard.inspect_text('docs/remote-mcp.md',host.encode())
+
+
 def test_templates_render_and_reject_missing_or_injected_values():
     renderer = module("render_deploy")
     config = json.loads((ROOT / "deploy/settings.json.example").read_text())

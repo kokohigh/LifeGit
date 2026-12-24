@@ -11,7 +11,10 @@ from urllib.parse import urlsplit
 
 ZERO = "0" * 40
 ALLOWED_HOSTS = {"github.com", "pypi.org", "files.pythonhosted.org", "cryptography.io",
-                 "py.sdk.modelcontextprotocol.io", "keyring.readthedocs.io"}
+                 "py.sdk.modelcontextprotocol.io", "keyring.readthedocs.io",
+                 # Public protocol/client documentation, never deployment hosts.
+                 "modelcontextprotocol.io", "platform.muse.ai", "www.meta.com",
+                 "meta-models.github.io"}
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN (?:[A-Z ]*PRIVATE KEY|OPENSSH PRIVATE KEY)-----"),
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{15,})\b"),

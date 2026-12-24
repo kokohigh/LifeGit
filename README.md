@@ -180,3 +180,6 @@ uv run lifegit-web
 - 允许接入的客户端。
 
 项目仓库：<https://github.com/kokohigh/LifeGit>
+## 远程 MCP 开发说明
+
+新增远程 Streamable HTTP / API Key 方式及 Muse 官方来源说明见 [远程 MCP](docs/remote-mcp.md)。本次功能尚未部署；stdio 安装配置已固定到公开的兼容提交，不再依赖旧 main。

@@ -18,8 +18,11 @@ document.addEventListener('close',event=>{
 },true);
 function notify(message, error = false) {
   const node = $('#notice');
-  (document.querySelector('dialog[open]') || document.body).append(node);
-  node.textContent = message; node.className = error ? 'error' : ''; node.hidden = false;
+  const dialog=document.querySelector('dialog[open]');
+  const contextual=actionTrigger?.closest('form,section');
+  (dialog && contextual && dialog.contains(contextual) ? contextual : dialog?.querySelector('form') || dialog || document.body).append(node);
+  node.replaceChildren(element('span',message),button('关闭提示',()=>{node.hidden=true;}));
+  node.className = error ? 'error' : ''; node.hidden = false;
   node.setAttribute('role',error ? 'alert' : 'status');
   clearTimeout(messageTimer); if (!error) messageTimer = setTimeout(() => {node.hidden = true;}, 7000);
 }
@@ -71,6 +74,7 @@ function clearMemory() {
   for (const dialog of document.querySelectorAll('dialog')) dialog.close();
   $('#record-form').reset(); $('#filters').reset(); $('#topic-form').reset();
   $('#account-menu').open=false;
+  clearRemoteSecret();$('#remote-keys').replaceChildren();
   $('#memory-search').value = ''; $('#scope-summary').textContent = '';
   $('#mcp-config').value = ''; $('#config-section').hidden = true; $('#grants').replaceChildren(); $('#grant-topics').replaceChildren(); $('#paired-clients').replaceChildren(); $('#pairing-password').value = ''; $('#grant-form').reset(); $('#grant-history').disabled = false;
   $('#topic-name').textContent = '从一个主题开始';
@@ -327,9 +331,26 @@ function permissionText(scope) {
   return Object.entries(labels).filter(([key]) => scope[key]).map(([,label]) => label).join('、') || '仅列出主题';
 }
 async function loadGrants() {
+  const remoteIds=new Set();
+  $('#remote-list-section').hidden=!state.account_mode;
+  if(state.account_mode){
+    const {keys}=await api('/api/remote-keys');
+    $('#remote-keys').replaceChildren(...keys.map(key=>{
+      remoteIds.add(key.client_id);
+      const node=element('section',undefined,'reviewed-item');
+      const expired=key.expired;
+      node.append(element('h3',key.label),element('p',permissionText(key)),
+        element('p',(expired?'已过期':key.active?'访问已启用':'访问已暂停')+'；密钥到期：'+localTime(key.expires_at*1000),'hint'));
+      const enable=button('启用剩余有效期内访问',async()=>{await api('/api/remote-enable',{client_id:key.client_id});await loadGrants();notify('已启用，访问将在原密钥到期时结束。');});
+      enable.disabled=expired||key.active;
+      node.append(enable,button('撤销远程密钥',async()=>{await api('/api/unpair',{client_id:key.client_id});clearRemoteSecret();await loadGrants();notify('远程密钥已撤销，后续请求将被拒绝。');}));
+      return node;
+    }));
+    if(!keys.length)$('#remote-keys').append(element('p','尚无远程连接。为每位 Agent 创建独立连接，先从只读范围开始。','empty'));
+  }
   if (state.pairing_available) {
     const {clients} = await api('/api/pairings');
-    $('#paired-clients').replaceChildren(...clients.map(client => {
+    $('#paired-clients').replaceChildren(...clients.filter(client=>!remoteIds.has(client.client_id)).map(client => {
       const node = element('div', undefined, 'reviewed-item');
       const titles = client.topic_ids.map(id => state.topics.find(t => t.topic_id === id)?.title || id).join('、');
       node.append(element('h3', client.label), element('p', titles + '；权限：' + permissionText(client) + '；每次最长 ' + client.minutes + ' 分钟'),
@@ -339,7 +360,7 @@ async function loadGrants() {
         }));
       return node;
     }));
-    if (!clients.length) $('#paired-clients').append(element('p', '尚无已配对客户端。', 'hint'));
+    if (!clients.some(client=>!remoteIds.has(client.client_id))) $('#paired-clients').append(element('p', '尚无 stdio 配对客户端。', 'hint'));
   } else {
     $('#paired-clients').replaceChildren(element('p', '持久配对目前需要 macOS 钥匙串；可使用临时连接。', 'hint'));
   }
@@ -355,8 +376,10 @@ async function loadGrants() {
   if (selected && !state.locked) await loadTopic();
 }
 $('#connect-ai').addEventListener('click', () => safe(async () => {
+  $('#grant-form').reset();clearRemoteSecret();
   $('#mcp-config').value = ''; $('#config-section').hidden = true;
-  $('#connection-mode').value = state.pairing_available ? 'paired' : 'temporary'; updateConnectionMode();
+  $('#connection-mode option[value="remote"]').disabled=!state.account_mode;
+  $('#connection-mode').value = state.account_mode ? 'remote' : state.pairing_available ? 'paired' : 'temporary'; updateConnectionMode();
   $('#grant-topics').replaceChildren(...state.topics.map(topic => {
     const label = element('label', undefined, 'choice'); const input = element('input');
     input.type = 'checkbox'; input.value = topic.topic_id; input.checked = topic.topic_id === selected;
@@ -369,29 +392,60 @@ $('#grant-read').addEventListener('change', () => {
   if (!$('#grant-read').checked) $('#grant-history').checked = false;
 });
 $('#grant-form').addEventListener('submit', event => {event.preventDefault(); safe(() => formAction($('#grant-form'),async () => {
+  clearRemoteSecret();
+  const remote=$('#connection-mode').value==='remote';
   const identityOnly = $('#connection-mode').value === 'identity';
   const topic_ids = identityOnly ? [] : [...document.querySelectorAll('#grant-topics input:checked')].map(input => input.value);
-  if (!topic_ids.length && !identityOnly) throw new Error('请至少选择一个主题，或选择仅配对身份。');
+  if (!topic_ids.length && !identityOnly && !remote) throw new Error('请至少选择一个主题，或选择仅配对身份。');
   const paired = $('#connection-mode').value !== 'temporary';
   const body = {label:$('#assistant-label').value, topic_ids, read:$('#grant-read').checked,
     read_history:$('#grant-history').checked, create:$('#grant-create').checked,
     revise:$('#grant-revise').checked, dispute:$('#grant-dispute').checked, minutes:Number($('#grant-minutes').value)};
   if (paired) body.passphrase = $('#pairing-password').value;
-  const result = await api(paired ? '/api/pairings' : '/api/grants', body);
+  const result = await api(remote ? '/api/remote-keys' : paired ? '/api/pairings' : '/api/grants', body);
   $('#pairing-password').value = '';
-
-  $('#mcp-config').value = JSON.stringify(result.config, null, 2); $('#config-section').hidden = false;
-  await loadGrants(); $('#mcp-config').focus(); $('#mcp-config').select();
+  if(remote){
+    $('#config-section').hidden=true;$('#mcp-config').value='';
+    $('#remote-url').value=result.url;$('#remote-key').value=result.key;
+    $('#remote-expiry').textContent='此密钥与访问将在 '+localTime(result.expires_at*1000)+' 到期。';
+    $('#remote-output').hidden=false;
+  }else{$('#mcp-config').value = JSON.stringify(result.config, null, 2); $('#config-section').hidden = false;}
+  await loadGrants();
+  if(remote)$('#remote-output').scrollIntoView({block:'start'});
+  else{$('#mcp-config').focus(); $('#mcp-config').select();}
 }));});
-$('#ai-dialog').addEventListener('close', () => {$('#pairing-password').value = ''; $('#mcp-config').value = ''; $('#config-section').hidden = true;});
+$('#ai-dialog').addEventListener('close', () => {clearRemoteSecret();$('#pairing-password').value = ''; $('#mcp-config').value = ''; $('#config-section').hidden = true;});
+
+function clearRemoteSecret(){
+  $('#remote-key').value='';$('#remote-key').type='password';$('#remote-url').value='';
+  $('#remote-output').hidden=true;$('#show-remote-key').textContent='显示密钥';
+}
+$('#hide-remote-key').addEventListener('click',clearRemoteSecret);
+$('#refresh-remote-keys').addEventListener('click',()=>safe(loadGrants));
+$('#show-remote-key').addEventListener('click',()=>{
+  const hidden=$('#remote-key').type==='password';$('#remote-key').type=hidden?'text':'password';
+  $('#show-remote-key').textContent=hidden?'遮住密钥':'显示密钥';
+});
+$('#copy-remote-key').addEventListener('click',()=>safe(async()=>{
+  if(!$('#remote-key').value)throw new Error('密钥已隐藏，请新建连接后再复制。');
+  try{await navigator.clipboard.writeText($('#remote-key').value);notify('已复制密钥，请只保存到客户端的安全凭据表单。');}
+  catch(_){$('#remote-key').focus();$('#remote-key').select();throw new Error('浏览器不允许自动复制，请在本机手动复制选中内容。');}
+}));
 
 function updateConnectionMode() {
+  clearRemoteSecret();$('#mcp-config').value='';$('#config-section').hidden=true;
+  const remote=$('#connection-mode').value==='remote';
   const paired = $('#connection-mode').value !== 'temporary';
   const identityOnly = $('#connection-mode').value === 'identity';
   $('#grant-topics').closest('fieldset').hidden = identityOnly;
   for (const id of ['grant-read','grant-history','grant-create','grant-revise','grant-dispute']) $('#'+id).closest('.form-row').hidden = identityOnly;
   $('#pairing-password-label').hidden = !paired; $('#pairing-password').required = paired;
-  $('#duration-label').textContent = paired ? '每次访问最长' : '授权有效期';
+  $('#duration-label').textContent = remote ? '密钥与访问有效期' : paired ? '每次访问最长' : '授权有效期';
+  $('#grant-form button.primary').textContent=remote?'创建远程密钥':'生成 MCP 配置';
+  if(remote){$('#grant-minutes').value='15';$('#grant-read').checked=true;for(const id of ['grant-history','grant-create','grant-revise','grant-dispute'])$('#'+id).checked=false;}
+  $('#grant-history').disabled=!$('#grant-read').checked;
+  $('#connection-intro').textContent=remote ? '远程密钥在明确的范围和有效期内直接授权，不弹出 LifeGit 逐次确认。只发给可信 Agent；默认只读，锁库或重启会暂停访问。可不选主题，稍后通过单条记忆的分享与权限授权。' : paired ? '首次配对确定权限上限，以后在支持表单确认的 Agent 客户端确认本次访问。' : '临时凭据直接授权至本次到期，锁库或重启后失效；不保存数据库口令。';
+  $('#key-storage-hint').textContent=remote ? '此密码仅用于本人验证，不是 API Key。远程连接不会弹出逐次确认；锁库或重启后访问暂停。' : '口令保存在' + state.key_storage + '，并在你于客户端确认后解锁。只与会展示本人确认的可信客户端配对。';
   if (!paired) $('#pairing-password').value = '';
 }
 $('#connection-mode').addEventListener('change', updateConnectionMode);
